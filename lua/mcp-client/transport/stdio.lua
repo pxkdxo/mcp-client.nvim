@@ -31,6 +31,7 @@ function Stdio.spawn(opts)
     _pending = {},
     _stdout = "",
     _stderr = {},
+    _request_timeout = opts.request_timeout or transport_util.DEFAULT_REQUEST_TIMEOUT_MS,
     _closed = false,
     _exited = false,
   }, Stdio)
@@ -164,16 +165,37 @@ end
 
 --- Send a request; `callback(err, envelope)` fires with the response, or
 --- with an error if the process exits first.
-function Stdio:request(message, callback)
+function Stdio:request(message, callback, opts)
+  opts = opts or {}
+  local timer
+  local function finish(err, result, response)
+    transport_util.stop_timer(timer)
+    callback(err, result, response)
+  end
   if message.id ~= nil then
-    self._pending[message.id] = callback
+    self._pending[message.id] = finish
   end
   local err = self:_write(message)
   if err then
     if message.id ~= nil then
       self._pending[message.id] = nil
     end
-    callback(err, nil, nil)
+    finish(err, nil, nil)
+  elseif message.id ~= nil and not opts.long_lived then
+    timer = vim.defer_fn(function()
+      if self._pending[message.id] ~= finish then
+        return
+      end
+      self._pending[message.id] = nil
+      if message.method ~= "initialize" and message.method ~= "server/discover" then
+        self:notify({
+          jsonrpc = "2.0",
+          method = "notifications/cancelled",
+          params = { requestId = message.id, reason = "request timed out" },
+        })
+      end
+      finish("request timed out", nil, nil)
+    end, opts.timeout or self._request_timeout)
   end
 end
 
@@ -197,6 +219,11 @@ function Stdio:close()
     return
   end
   self._closed = true
+  local pending = self._pending
+  self._pending = {}
+  for _, callback in pairs(pending) do
+    pcall(callback, "transport is closed", nil, nil)
+  end
   if self._exited then
     return
   end
@@ -233,6 +260,8 @@ function M.connect(config, on_done)
   end
 
   local settled = false
+  -- The handshake has its own deadline below.
+  local handshake_opts = { long_lived = true }
   local function finish(result, err)
     if settled then
       return
@@ -282,7 +311,7 @@ function M.connect(config, on_done)
         initialize_result = decoded,
         description = protocol.server_description(decoded),
       }, nil)
-    end)
+    end, handshake_opts)
   end
 
   local function probe(version, retried)
@@ -324,7 +353,7 @@ function M.connect(config, on_done)
         return finish(nil, err)
       end
       legacy()
-    end)
+    end, handshake_opts)
   end
 
   probe(protocol.MODERN_VERSIONS[1], false)

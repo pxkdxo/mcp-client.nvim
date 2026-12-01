@@ -4,16 +4,16 @@
 --- `endpoint` event naming the URL to POST JSON-RPC messages to; further
 --- JSON-RPC responses/notifications arrive asynchronously over that same
 --- stream rather than in the POST's own response body. The GET stream is
---- one long-lived curl process (raw = {"-N"} to disable curl's buffering),
+--- one long-lived curl process with buffering disabled,
 --- fed incrementally via the `stream` callback rather than re-invoked per
 --- message.
-local curl = require("plenary.curl")
+local curl = require("mcp-client.transport.http")
 local transport_util = require("mcp-client.transport.util")
 
 local LegacySse = {}
 LegacySse.__index = LegacySse
 
---- Incrementally parses SSE lines matching plenary.job's `on_stdout`/
+--- Incrementally parses SSE lines matching the HTTP driver's
 --- `stream` contract (already split on "\n", "\r" stripped). Feed lines via
 --- :feed_line(line); it invokes on_event({event=..., data=...}) once each
 --- event's terminating blank line arrives. Shared with the Streamable HTTP
@@ -32,6 +32,8 @@ function LegacySse.new(opts)
     headers = opts.headers or {},
     _job = opts.job,
     _pending = {},
+    _jobs = {},
+    request_timeout = opts.request_timeout or transport_util.DEFAULT_REQUEST_TIMEOUT_MS,
     _closed = false,
     _retry_hint = nil,
   }, LegacySse)
@@ -89,77 +91,81 @@ function LegacySse:attach_parser()
 end
 
 function LegacySse:feed_line(line)
-  if self._parser then
+  if self._parser and not self._closed then
     self._parser:feed_line(line)
   end
 end
 
---- Send a JSON-RPC request. The legacy transport POSTs to the discovered
---- endpoint (expecting 202 Accepted with no body) and the actual result
---- arrives later over the SSE stream, dispatched via feed()/_handle_message.
-function LegacySse:request(rpc_message, callback)
+function LegacySse:_post(message, timeout, on_done)
+  local job
+  job = curl.post(self.endpoint, {
+    headers = vim.tbl_extend("force", { ["Content-Type"] = "application/json" }, self.headers),
+    body = vim.json.encode(message),
+    timeout = timeout,
+    callback = vim.schedule_wrap(function(response)
+      self._jobs[job] = nil
+      if response.status < 200 or response.status >= 300 then
+        return on_done(string.format("server returned status %d posting to legacy endpoint", response.status), response)
+      end
+      on_done(nil, response)
+    end),
+    on_error = vim.schedule_wrap(function(err)
+      self._jobs[job] = nil
+      on_done(transport_util.describe_curl_error(err))
+    end),
+  })
+  self._jobs[job] = true
+  return job
+end
+
+--- The reply normally arrives on the separate SSE stream after POST acceptance.
+function LegacySse:request(message, callback)
   if self._closed then
     return callback("transport is closed", nil, nil)
   end
 
-  if rpc_message.id ~= nil then
-    self._pending[rpc_message.id] = callback
+  local timer
+  local done = false
+  local function finish(err, result, response)
+    if done then
+      return
+    end
+    done = true
+    transport_util.stop_timer(timer)
+    if message.id ~= nil and self._pending[message.id] then
+      self._pending[message.id] = nil
+    end
+    callback(err, result, response)
   end
-
-  curl.post(self.endpoint, {
-    headers = vim.tbl_extend("force", { ["Content-Type"] = "application/json" }, self.headers),
-    body = vim.json.encode(rpc_message),
-    callback = vim.schedule_wrap(function(response)
-      if not response or response.status < 200 or response.status >= 300 then
-        if rpc_message.id ~= nil then
-          self._pending[rpc_message.id] = nil
-        end
-        return callback(
-          string.format("server returned status %d posting to legacy endpoint", response and response.status or -1),
-          nil,
-          response
-        )
+  if message.id ~= nil then
+    self._pending[message.id] = finish
+  end
+  local job = self:_post(message, self.request_timeout, function(err, response)
+    if err then
+      return finish(err, nil, response)
+    end
+    if not done and response.body ~= "" then
+      local ok, decoded = pcall(vim.json.decode, response.body)
+      if ok and type(decoded) == "table" then
+        self:_handle_message(decoded)
       end
-      -- 2xx with no body: the real response arrives over the SSE stream.
-      -- If the POST body itself already carries the JSON-RPC result
-      -- (some servers reply inline), handle it directly too.
-      if response.body and response.body ~= "" then
-        local ok, decoded = pcall(vim.json.decode, response.body)
-        if ok and type(decoded) == "table" then
-          self:_handle_message(decoded)
-        end
-      end
-    end),
-    on_error = vim.schedule_wrap(function(err)
-      if rpc_message.id ~= nil then
-        self._pending[rpc_message.id] = nil
-      end
-      callback(transport_util.describe_curl_error(err), nil, nil)
-    end),
-  })
+    end
+  end)
+  timer = vim.defer_fn(function()
+    job:shutdown()
+    finish("request timed out", nil, nil)
+  end, self.request_timeout)
 end
 
---- POST a message that expects no JSON-RPC reply. `on_done(err)` fires once
---- the server has accepted it.
-function LegacySse:notify(rpc_message, on_done)
+--- POST a notification or a response to a server request.
+function LegacySse:notify(message, on_done)
   on_done = on_done or function() end
   if self._closed then
     return on_done("transport is closed")
   end
-  curl.post(self.endpoint, {
-    headers = vim.tbl_extend("force", { ["Content-Type"] = "application/json" }, self.headers),
-    body = vim.json.encode(rpc_message),
-    raw = transport_util.max_time_args(30000),
-    callback = vim.schedule_wrap(function(response)
-      if response.status < 200 or response.status >= 300 then
-        return on_done(string.format("server returned status %d posting to legacy endpoint", response.status))
-      end
-      on_done(nil)
-    end),
-    on_error = vim.schedule_wrap(function(err)
-      on_done(transport_util.describe_curl_error(err))
-    end),
-  })
+  self:_post(message, 30000, function(err)
+    on_done(err)
+  end)
 end
 
 --- Answer a server-to-client request.
@@ -170,7 +176,7 @@ end
 --- Expose the long-lived curl GET Job serving the SSE stream, so the
 --- session/reconnect layer can hook its exit (to detect a dropped stream)
 --- and drive the intentional-close mechanism (set
---- `job.user_data.intentional_close` before `vim.uv.kill(job:pid(), ...)`).
+--- `job.user_data.intentional_close` before shutting down the job).
 --- Returns nil if no job was handed in (e.g. a unit test constructing the
 --- transport without a real stream).
 function LegacySse:get_stream_job()
@@ -178,9 +184,21 @@ function LegacySse:get_stream_job()
 end
 
 function LegacySse:close()
+  if self._closed then
+    return
+  end
   self._closed = true
   if self._job then
     self._job:shutdown()
+  end
+  for job in pairs(self._jobs) do
+    job:shutdown()
+  end
+  self._jobs = {}
+  local pending = self._pending
+  self._pending = {}
+  for _, callback in pairs(pending) do
+    pcall(callback, "transport is closed", nil, nil)
   end
 end
 

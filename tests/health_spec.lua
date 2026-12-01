@@ -46,6 +46,7 @@ end
 local function fake_hub(name, url, stopped)
   local obj = {
     name = name,
+    config_key = name,
     config = { url = url, name = name },
   }
   function obj:is_stopped()

@@ -19,14 +19,18 @@
 local mcp_client = require("mcp-client.client")
 local config = require("mcp-client.config")
 local tls = require("mcp-client.transport.tls")
+local http = require("mcp-client.transport.http")
 
 local M = {}
 
 --- Find the live client object for a server by name, or nil if none is registered
 --- (i.e. it never connected, or was fully torn down).
-local function live_client(name)
-  local matches = mcp_client.get_clients({ name = name })
-  return matches[1]
+local function native_client(name)
+  for _, obj in ipairs(mcp_client.get_clients({ name = name })) do
+    if obj.transport == "native" then
+      return obj
+    end
+  end
 end
 
 --- Human-readable absolute time for a unix timestamp, for the expiry line.
@@ -123,7 +127,7 @@ end
 
 --- Report connection + auth status for one configured server.
 local function report_hub(reporter, name, record)
-  local obj = live_client(name)
+  local obj = mcp_client.get_clients({ config_key = name })[1]
 
   if not obj then
     reporter.error(
@@ -176,7 +180,7 @@ local function report_native(reporter, native_servers)
   for _, name in ipairs(native_servers) do
     -- Correlate with the live registry so a native server that was somehow
     -- removed is reported accurately, not just because setup listed it.
-    local obj = live_client(name)
+    local obj = native_client(name)
     if obj and not obj:is_stopped() then
       reporter.ok(string.format("native server %q: registered (in-process)", name))
     elseif obj then
@@ -196,15 +200,10 @@ function M.check(reporter)
 
   reporter.start("mcp-client")
 
-  if pcall(require, "plenary.curl") then
-    reporter.ok("plenary.nvim is installed")
+  if vim.fn.executable(http.executable()) == 1 then
+    reporter.ok("curl is available")
   else
-    reporter.error("plenary.nvim is not installed; the HTTP transports and OAuth flow need it")
-  end
-  if vim.fn.executable("curl") == 1 then
-    reporter.ok("curl is on PATH")
-  else
-    reporter.error("curl is not on PATH; the HTTP transports and OAuth flow need it")
+    reporter.error("curl is unavailable; the HTTP transports and OAuth flow need it")
   end
 
   reporter.info(

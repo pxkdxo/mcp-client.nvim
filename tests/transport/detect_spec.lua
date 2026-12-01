@@ -73,6 +73,25 @@ describe("transport.detect", function()
     result.client:close()
   end)
 
+  it("retains the session header from a streamed InitializeResult", function()
+    server = FakeServer.new({ era = "legacy" })
+    local route = server._route
+    server._route = function(self, method, path, message, head)
+      local reply = route(self, method, path, message, head)
+      if message and message.method == "initialize" then
+        reply.headers["Content-Type"] = "text/event-stream"
+        reply.body = "data: " .. reply.body .. "\n\n"
+      end
+      return reply
+    end
+
+    local result, err = connect(server.url)
+    assert.is_nil(err)
+    assert.are.equal("fake-session", result.session_id)
+    assert.are.equal("fake-session", header(server:last("notifications/initialized").head, "Mcp%-Session%-Id"))
+    result.client:close()
+  end)
+
   it("refuses a legacy server that negotiates a revision this client does not speak", function()
     server = FakeServer.new({ era = "legacy", legacy_version = "2023-01-01" })
     local result, err = connect(server.url)

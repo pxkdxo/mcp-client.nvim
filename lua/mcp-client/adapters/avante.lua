@@ -238,14 +238,35 @@ end
 --- `M.custom_slash_commands()` call -- same shape and staleness handling as
 --- `tools_cache`/`refresh_client_tools` above.
 local prompts_cache = {} ---@type table<string, table[]>
+local prompt_requests = {}
+local publish_scheduled = false
 
 --- Ask one client for its current prompt listing via `prompts/list`.
 --- Mirrors `refresh_client_tools`.
 local function refresh_client_prompts(mcp_client)
+  local id = mcp_client.id
+  local request = {}
+  prompt_requests[id] = request
   rpc.list_all(mcp_client, "prompts/list", "prompts", function(err, prompts)
-    if not err then
-      prompts_cache[mcp_client.id] = prompts
+    if prompt_requests[id] ~= request then
+      return
     end
+    prompt_requests[id] = nil
+    if err or mcp_client:is_stopped() then
+      return
+    end
+    prompts_cache[id] = prompts
+    local config = package.loaded["avante.config"]
+    if not config or publish_scheduled then
+      return
+    end
+    publish_scheduled = true
+    vim.schedule(function()
+      publish_scheduled = false
+      if package.loaded["avante.config"] == config then
+        M.custom_slash_commands(true)
+      end
+    end)
   end)
 end
 
@@ -376,20 +397,28 @@ end
 --- Usage: call this (or `M.refresh()`) once after `require("avante").setup()`
 --- and again from an `MCPAttach`/`MCPDetach` autocmd to keep the live
 --- `Config.slash_commands` array current as clients connect and disconnect.
-function M.custom_slash_commands()
+function M.custom_slash_commands(cached_only)
   local commands = {}
+  local live = {}
   for _, mcp_client in ipairs(client.get_clients()) do
     if not mcp_client:is_stopped() then
-      refresh_client_prompts(mcp_client)
+      live[mcp_client.id] = true
+      if not cached_only then
+        refresh_client_prompts(mcp_client)
+      end
       for _, prompt_info in ipairs(prompts_cache[mcp_client.id] or {}) do
         table.insert(commands, build_prompt_command(mcp_client, prompt_info))
       end
-    else
-      -- Same staleness handling as tools_cache: a stopped client's
-      -- cache entry is dropped so a later reconnect under the same id
-      -- starts clean rather than replaying a previous session's
-      -- listing.
-      prompts_cache[mcp_client.id] = nil
+    end
+  end
+  for id in pairs(prompts_cache) do
+    if not live[id] then
+      prompts_cache[id] = nil
+    end
+  end
+  for id in pairs(prompt_requests) do
+    if not live[id] then
+      prompt_requests[id] = nil
     end
   end
 

@@ -11,7 +11,7 @@
 ---   * legacy: the server may assign an `Mcp-Session-Id`, echoed on every
 ---     request and released with DELETE on close; `start_listening()` opens
 ---     the standalone GET stream for server-initiated messages.
-local curl = require("plenary.curl")
+local curl = require("mcp-client.transport.http")
 local transport_util = require("mcp-client.transport.util")
 
 local SseParser = transport_util.SseParser
@@ -43,8 +43,10 @@ function StreamableHttp.new(opts)
     protocol_version = opts.protocol_version,
     session_id = opts.session_id,
     headers = opts.headers or {},
+    request_timeout = opts.request_timeout or transport_util.DEFAULT_REQUEST_TIMEOUT_MS,
     _closed = false,
-    _long_lived = {},
+    _jobs = {},
+    _retries = {},
     _listener = nil,
     _on_message = nil,
   }, StreamableHttp)
@@ -98,100 +100,146 @@ end
 ---
 --- @param opts table|nil
 ---   headers    (table|nil) extra headers for this request only
----   timeout    (number|nil) whole-request bound in ms (default: unbounded)
----   long_lived (boolean|nil) the request is killed on close()
+---   timeout    (number|nil) whole-request bound in ms
+---   long_lived (boolean|nil) a subscription with no request deadline
+---   wait_for_http (boolean|nil) keep streamed replies until HTTP metadata is available
 function StreamableHttp:request(message, callback, opts)
   opts = opts or {}
   if self._closed then
     return callback("transport is closed", nil, nil)
   end
 
+  local timeout = opts.timeout or (not opts.long_lived and self.request_timeout) or nil
+  local deadline = timeout and (vim.uv.now() + timeout)
   local resolved = false
+  local retry_timer, last_event_id, retry_ms
+
   local function resolve(err, envelope, response)
     if resolved then
       return
     end
     resolved = true
+    if retry_timer then
+      self._retries[retry_timer] = nil
+      transport_util.stop_timer(retry_timer)
+      retry_timer = nil
+    end
     callback(err, envelope, response)
   end
 
-  local function accept_response(envelope, response)
-    resolve(transport_util.rpc_error_message(envelope), envelope, response)
-  end
+  local attempt
 
-  -- A response stream may interleave notifications and server requests with
-  -- the response itself; route each message as soon as its event completes.
-  local streamed_any = false
-  local parser = SseParser.new(function(event)
-    local ok, decoded = pcall(vim.json.decode, event.data)
-    if not ok or type(decoded) ~= "table" then
+  -- A legacy server can close a POST response after an SSE priming event.
+  -- Resume that stream with GET and keep waiting for the original request id.
+  local function interrupted(err, response)
+    if not resolved and not self._closed and self.era == "legacy" and last_event_id and last_event_id ~= "" then
+      local delay = math.max(1, retry_ms or LISTEN_RETRY_MS)
+      local remaining = deadline and (deadline - vim.uv.now())
+      if remaining and remaining <= 0 then
+        return resolve("request timed out", nil, response)
+      end
+      local timer
+      timer = vim.defer_fn(function()
+        if retry_timer ~= timer then
+          return
+        end
+        self._retries[timer] = nil
+        retry_timer = nil
+        attempt(true)
+      end, remaining and math.min(delay, remaining) or delay)
+      retry_timer = timer
+      self._retries[timer] = resolve
       return
     end
-    if decoded.method ~= nil then
-      self:_dispatch(decoded)
-    elseif decoded.id == message.id then
-      accept_response(decoded, nil)
-    end
-  end)
-
-  local raw = { "-N" }
-  if opts.timeout then
-    vim.list_extend(raw, transport_util.max_time_args(opts.timeout))
+    resolve(err, nil, response)
   end
 
-  local job
-  job = curl.post(self.url, {
-    headers = self:_headers(message, opts.headers),
-    body = vim.json.encode(message),
-    raw = raw,
-    stream = vim.schedule_wrap(function(_, line)
-      if line ~= nil then
-        streamed_any = true
-        parser:feed_line(line)
-      end
-    end),
-    callback = vim.schedule_wrap(function(response)
-      self._long_lived[job] = nil
-      self:_track_session(response)
-      parser:feed_line("")
-      if resolved then
+  attempt = function(resume)
+    if self._closed or resolved then
+      return resolve("request cancelled", nil, nil)
+    end
+    local remaining = resume and deadline and (deadline - vim.uv.now()) or timeout
+    if remaining and remaining <= 0 then
+      return resolve("request timed out", nil, nil)
+    end
+
+    local streamed_any, envelope
+    local parser = SseParser.new(function(event)
+      last_event_id = event.id or last_event_id
+      retry_ms = event.retry or retry_ms
+      local ok, decoded = pcall(vim.json.decode, event.data)
+      if not ok or type(decoded) ~= "table" then
         return
       end
-
-      -- The POST carries exactly one response, so a response envelope in the
-      -- body answers this request even if its id was not matched mid-stream.
-      local messages = transport_util.decode_messages(response.body)
-      local envelope
-      for _, decoded in ipairs(messages) do
-        if decoded.method ~= nil then
-          if not streamed_any then
-            self:_dispatch(decoded)
-          end
-        elseif envelope == nil or decoded.id == message.id then
-          envelope = decoded
+      if decoded.method ~= nil then
+        self:_dispatch(decoded)
+      elseif decoded.id == message.id then
+        envelope = decoded
+        if not opts.wait_for_http then
+          resolve(transport_util.rpc_error_message(envelope), envelope, nil)
         end
       end
+    end)
 
-      if response.status < 200 or response.status >= 300 then
-        local detail = transport_util.rpc_error_message(envelope) or response.body or ""
-        return resolve(string.format("server returned status %d: %s", response.status, detail), envelope, response)
-      end
-      if envelope then
-        return accept_response(envelope, response)
-      end
-      if #messages == 0 and response.body ~= nil and response.body ~= "" then
-        return resolve("failed to decode server response: " .. response.body, nil, response)
-      end
-      resolve("server closed the response without a JSON-RPC response", nil, response)
-    end),
-    on_error = vim.schedule_wrap(function(err)
-      self._long_lived[job] = nil
-      resolve(transport_util.describe_curl_error(err), nil, nil)
-    end),
-  })
-  if opts.long_lived then
-    self._long_lived[job] = true
+    local headers = self:_headers(message, opts.headers)
+    if resume then
+      headers["Last-Event-ID"] = last_event_id
+      headers["Accept"] = "text/event-stream"
+      headers["Content-Type"] = nil
+    end
+    local job
+    local send = resume and curl.get or curl.post
+    job = send(self.url, {
+      headers = headers,
+      body = not resume and vim.json.encode(message) or nil,
+      timeout = remaining,
+      capture_body = not opts.long_lived,
+      stream = vim.schedule_wrap(function(_, line)
+        if not self._closed and line ~= nil then
+          streamed_any = true
+          parser:feed_line(line)
+        end
+      end),
+      callback = vim.schedule_wrap(function(response)
+        self._jobs[job] = nil
+        if self._closed or resolved then
+          return resolve("request cancelled", nil, response)
+        end
+        self:_track_session(response)
+        parser:feed_line("")
+        if resolved then
+          return
+        end
+
+        local messages = transport_util.decode_messages(response.body)
+        for _, decoded in ipairs(messages) do
+          if decoded.method ~= nil then
+            if not streamed_any then
+              self:_dispatch(decoded)
+            end
+          elseif decoded.id == message.id or (not resume and envelope == nil) then
+            envelope = decoded
+          end
+        end
+
+        if response.status < 200 or response.status >= 300 then
+          local detail = transport_util.rpc_error_message(envelope) or response.body or ""
+          return resolve(string.format("server returned status %d: %s", response.status, detail), envelope, response)
+        end
+        if envelope then
+          return resolve(transport_util.rpc_error_message(envelope), envelope, response)
+        end
+        interrupted("server closed the response without a JSON-RPC response", response)
+      end),
+      on_error = vim.schedule_wrap(function(err)
+        self._jobs[job] = nil
+        interrupted(transport_util.describe_curl_error(err))
+      end),
+    })
+    self._jobs[job] = true
   end
+
+  attempt(false)
 end
 
 --- POST a message that expects no JSON-RPC reply (a notification, or a
@@ -202,20 +250,24 @@ function StreamableHttp:notify(message, on_done)
   if self._closed then
     return on_done("transport is closed")
   end
-  curl.post(self.url, {
+  local job
+  job = curl.post(self.url, {
     headers = self:_headers(message),
     body = vim.json.encode(message),
-    raw = transport_util.max_time_args(NOTIFY_TIMEOUT_MS),
+    timeout = NOTIFY_TIMEOUT_MS,
     callback = vim.schedule_wrap(function(response)
+      self._jobs[job] = nil
       if response.status < 200 or response.status >= 300 then
         return on_done(string.format("server returned status %d: %s", response.status, response.body or ""))
       end
       on_done(nil)
     end),
     on_error = vim.schedule_wrap(function(err)
+      self._jobs[job] = nil
       on_done(transport_util.describe_curl_error(err))
     end),
   })
+  self._jobs[job] = true
 end
 
 --- Answer a server-to-client request.
@@ -233,17 +285,26 @@ function StreamableHttp:start_listening()
     return
   end
   local idle_reopens = 0
+  local last_event_id, retry_ms
 
   local function open()
+    self._listener_retry = nil
     if self._closed then
       return
     end
-    local retry_ms
     local received = false
-    local parser = SseParser.new(function(event)
-      if event.retry then
-        retry_ms = event.retry
+    local function reopen()
+      if self._closed then
+        return
       end
+      idle_reopens = received and 0 or idle_reopens + 1
+      if idle_reopens <= LISTEN_MAX_IDLE_REOPENS then
+        self._listener_retry = vim.defer_fn(open, retry_ms or LISTEN_RETRY_MS)
+      end
+    end
+    local parser = SseParser.new(function(event)
+      last_event_id = event.id or last_event_id
+      retry_ms = event.retry or retry_ms
       local ok, decoded = pcall(vim.json.decode, event.data)
       if ok and type(decoded) == "table" and decoded.method ~= nil then
         received = true
@@ -252,9 +313,12 @@ function StreamableHttp:start_listening()
     end)
     local headers = self:_headers(nil, { ["Accept"] = "text/event-stream" })
     headers["Content-Type"] = nil
+    if last_event_id and last_event_id ~= "" then
+      headers["Last-Event-ID"] = last_event_id
+    end
     self._listener = curl.get(self.url, {
       headers = headers,
-      raw = { "-N" },
+      capture_body = false,
       stream = vim.schedule_wrap(function(_, line)
         if line ~= nil then
           parser:feed_line(line)
@@ -262,17 +326,13 @@ function StreamableHttp:start_listening()
       end),
       callback = vim.schedule_wrap(function(response)
         self._listener = nil
-        if self._closed or response.status < 200 or response.status >= 300 then
-          return
+        if response.status >= 200 and response.status < 300 then
+          reopen()
         end
-        idle_reopens = received and 0 or idle_reopens + 1
-        if idle_reopens > LISTEN_MAX_IDLE_REOPENS then
-          return
-        end
-        vim.defer_fn(open, retry_ms or LISTEN_RETRY_MS)
       end),
       on_error = vim.schedule_wrap(function()
         self._listener = nil
+        reopen()
       end),
     })
   end
@@ -290,22 +350,26 @@ function StreamableHttp:close()
     return
   end
   self._closed = true
+  transport_util.stop_timer(self._listener_retry)
   if self._listener then
     pcall(function()
       self._listener:shutdown()
     end)
     self._listener = nil
   end
-  for job in pairs(self._long_lived) do
+  for job in pairs(self._jobs) do
     pcall(function()
       job:shutdown()
     end)
   end
-  self._long_lived = {}
+  self._jobs = {}
+  for _, resolve in pairs(self._retries) do
+    pcall(resolve, "request cancelled", nil, nil)
+  end
   if self.era == "legacy" and self.session_id then
     curl.delete(self.url, {
       headers = self:_headers(),
-      raw = transport_util.max_time_args(5000),
+      timeout = 5000,
       callback = function() end,
       on_error = function() end,
     })

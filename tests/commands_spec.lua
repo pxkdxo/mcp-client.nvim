@@ -209,7 +209,8 @@ describe("commands (MCPAuth target resolution + completion)", function()
         end
         next_fake_id = next_fake_id + 1
         local stopped = false
-        local obj = { id = "fake-client:" .. next_fake_id, name = cfg.name, config = cfg }
+        local obj =
+          { id = "fake-client:" .. next_fake_id, name = cfg.name, config = cfg, config_key = connect_opts.config_key }
         function obj:is_stopped()
           return stopped
         end
@@ -247,7 +248,7 @@ describe("commands (MCPAuth target resolution + completion)", function()
           url = "https://server.example.com/mcp",
           name = "needs_auth",
           headers = { ["X-Custom"] = "keep-me" },
-          auth = { token_store = store },
+          auth = { token_store = store, client_id = "registered-client", scope = "tools:read" },
         }
         config._record_hub("needs_auth", {
           url = connect_config.url,
@@ -264,6 +265,8 @@ describe("commands (MCPAuth target resolution + completion)", function()
 
         assert.are.equal(1, #run_flow_calls)
         assert.are.equal(connect_config.url, run_flow_calls[1].server_url)
+        assert.are.equal("registered-client", run_flow_calls[1].client_id)
+        assert.are.equal("tools:read", run_flow_calls[1].scope)
 
         assert.are.equal(1, #store.saved)
         assert.are.equal("new-token", store.saved[1].access_token)
@@ -295,6 +298,7 @@ describe("commands (MCPAuth target resolution + completion)", function()
         local connect_calls = stub_client_connect()
         -- Pre-connect once, as if setup() already dialed this server.
         mcp_client.connect(connect_config, {
+          config_key = "already_connected",
           on_connect = function() end,
         })
         assert.are.equal(1, #mcp_client.get_clients({ name = "already_connected" }))
@@ -342,7 +346,7 @@ describe("commands (MCPAuth target resolution + completion)", function()
         local get_clients_calls = {}
         mcp_client.get_clients = function(filter)
           table.insert(get_clients_calls, filter)
-          if filter and filter.name == "fresh_target" then
+          if filter and filter.config_key == "fresh_target" then
             return {}
           end
           return { other_name_client }
@@ -355,7 +359,7 @@ describe("commands (MCPAuth target resolution + completion)", function()
         end)
 
         assert.are.equal(1, #get_clients_calls)
-        assert.are.equal("fresh_target", get_clients_calls[1].name)
+        assert.are.equal("fresh_target", get_clients_calls[1].config_key)
         assert.is_false(disconnect_called)
         assert.are.equal(1, #connect_calls)
       end
@@ -626,7 +630,7 @@ describe("commands (MCPAuth target resolution + completion)", function()
     --- A connected client double registered under `name`.
     local function live(name, fields)
       local stopped = false
-      local obj = vim.tbl_extend("force", { name = name }, fields or {})
+      local obj = vim.tbl_extend("force", { name = name, config_key = name }, fields or {})
       function obj:is_stopped()
         return stopped
       end

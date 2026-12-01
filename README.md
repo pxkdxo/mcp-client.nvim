@@ -8,13 +8,12 @@ servers, and exposes their tools/resources/prompts to your AI plugins — all
 through the standard MCP protocol, with no server-proprietary management API.
 It speaks MCP 2026-07-28 and falls back to the handshake-based revisions
 (2025-11-25 back to 2024-11-05) for servers that have not moved yet.
-Any spec-compliant server works; [mcphub][mcphub] is a maintained example of a
-multi-server hub if you want one.
+[mcphub][mcphub] is an example of a multi-server hub that exposes MCP endpoints.
 
 - **Module name:** `require("mcp-client")` (deliberately *not* `require("mcphub")`).
-- **Requirements:** Neovim 0.10+, [plenary.nvim][plenary], and [`curl`][curl] on
-  `PATH` (the transports and the OAuth flow shell out to `curl` through
-  `plenary.curl` rather than hand-rolling TLS).
+- **Requirements:** Neovim 0.10+ and [`curl`][curl] 7.55+ on `PATH` for
+  HTTP connections and OAuth. Set `vim.g.mcp_client_curl_bin_path` to use a
+  custom curl executable.
 
 > **Security note up front:** native servers run **in-process, with full
 > Neovim/Lua privilege — there is no sandboxing.** Only register native servers
@@ -29,7 +28,6 @@ With [lazy.nvim][lazy]:
 ```lua
 {
   "pxkdxo/mcp-client.nvim",
-  dependencies = { "nvim-lua/plenary.nvim" },
   opts = {
     -- see Configuration below
   },
@@ -37,8 +35,7 @@ With [lazy.nvim][lazy]:
 ```
 
 lazy.nvim calls `require("mcp-client").setup(opts)` for you. With any other
-plugin manager, install `nvim-lua/plenary.nvim` alongside this plugin and call
-`setup()` yourself from anywhere in your config:
+plugin manager, call `setup()` from your config:
 
 ```lua
 require("mcp-client").setup({
@@ -114,9 +111,10 @@ understands:
 | `headers`          | table    | Optional. Extra headers merged into every HTTP request. |
 | `handlers`         | table    | Optional. Per-server client-feature handlers; see [Client features](#client-features-roots-elicitation-sampling). |
 | `timeout`          | number   | Optional. Milliseconds allowed for each connection step (default 10000). |
+| `request_timeout`  | number   | Optional. Deadline in milliseconds for an RPC on a connected server (default 120000). Long-lived notification streams stay open until disconnect. |
 | `discover_timeout` | number   | Optional. stdio only: milliseconds to wait for a reply to the modern discovery probe before treating the server as legacy (default 3000). |
 | `reconnect`        | table    | Optional. Backoff tuning: `initial_delay`, `max_delay`, `growth_factor`, `max_attempts`. |
-| `auth`             | table    | Optional. `{ token_store = <TokenStore> }` to supply your own store (see below). |
+| `auth`             | table    | Optional. `token_store` for your own store, `client_id` for a pre-registered OAuth client or metadata document URL, and `scope` for default OAuth scopes. |
 
 ### Protocol support
 
@@ -233,10 +231,12 @@ plugin sees their tools uniformly.
   **refused outright** — the client will not send an unauthenticated request
   over an insecure or unauthenticated non-localhost connection.
 
-For a non-localhost server, `setup()` automatically constructs a persistent
-`TokenStore` (keyed by the server name) and threads it into the connection, so a
-stored token is reused across Neovim sessions and refreshed transparently when
-it expires. Tokens are stored in the OS keychain where available (macOS
+You can supply a bearer token in `headers.Authorization`. For OAuth,
+`setup()` creates a persistent store for each non-localhost server, scoped
+to the server name and endpoint. Existing name-only entries are reused when
+their recorded resource matches the configured endpoint. Run `:MCPAuth` once
+if an older entry has no matching resource. Stored tokens are refreshed when
+they expire. Tokens are stored in the OS keychain where available (macOS
 `security`), otherwise in a `0600`-permissioned JSON file under
 `$XDG_DATA_HOME/mcp-client/` — never world-readable, never inside the plugin
 or your repo.
@@ -257,11 +257,11 @@ require("mcp-client").setup({
 
 ### Authenticating a server
 
-The plugin **does not** auto-open a browser login flow on startup — that would
-prompt on every launch and is an undesigned UX surface for v1. When a
-non-localhost server has no stored token yet, the connection fails closed with
-a clear message, and you authenticate **explicitly**, using the OAuth 2.1
-Dynamic-Client-Registration flow (RFC 7591 + PKCE), via `:MCPAuth`:
+Use `:MCPAuth` to start OAuth sign-in. The client discovers the authorization
+server through the resource metadata and supports OAuth and OpenID Connect
+discovery. Set `auth.client_id` to use a pre-registered client or a client
+metadata document. Otherwise the flow uses dynamic registration where the
+provider offers it. The authorization request uses PKCE.
 
 ```vim
 :MCPAuth
@@ -304,8 +304,8 @@ dcr.run_flow({ server_url = "https://your-server.example.com/mcp" }, function(to
     vim.notify("MCP auth failed: " .. tostring(err), vim.log.levels.ERROR)
     return
   end
-  -- Key must match the server name you use in setup() so the stored token is found.
-  store.new({ key = "remote_server" }):save(token)
+  -- Use the same key and endpoint as setup().
+  store.new({ key = "remote_server", server_url = "https://your-server.example.com/mcp" }):save(token)
   vim.notify("MCP server authenticated; re-run setup() or restart Neovim.")
 end)
 ```
@@ -352,6 +352,10 @@ Both adapters read tool/resource listings from the live client registry, so a
 server that connects or disconnects after startup is reflected on the next tool
 resolution.
 
+In CodeCompanion chat, use `/mcp_resources` to choose a resource and add its
+text to the draft. Avante publishes remote slash commands as soon as discovery
+finishes.
+
 ---
 
 ## Commands
@@ -367,8 +371,8 @@ resolution.
 
 ## Health check
 
-Run `:checkhealth mcp-client` to check that plenary.nvim and `curl` are
-available and to see, per configured server:
+Run `:checkhealth mcp-client` to check that `curl` is available and to see
+the following for each configured server:
 
 - **connection status** — connected (with transport and negotiated protocol)
   / disconnected / never-connected;
@@ -432,10 +436,19 @@ Methods: `is_stopped()`, `state()`, `request(rpc, cb)`, `notify(rpc)`,
 you — request metadata, header mirroring, and `input_required` retries — so
 callers send plain JSON-RPC.
 
+## Development
+
+Run `make test` for the local suite. Each spec runs in a fresh headless
+Neovim process. Make fetches pinned versions of Luassert and Say into `.deps`
+for test assertions. Run `make test SPEC=tests/protocol_spec.lua` for a single
+spec or set `MCP_CLIENT_LIVE=1` to enable checks against locally running hubs.
+
+Run `make lint` for formatting checks and `make conformance` for the selected
+official MCP scenarios. The conformance runner requires Node.js and npm.
+
 [mcp]: https://modelcontextprotocol.io/
 [avante]: https://github.com/yetone/avante.nvim
 [codecompanion]: https://github.com/olimorris/codecompanion.nvim
 [lazy]: https://github.com/folke/lazy.nvim
 [curl]: https://curl.se/
-[plenary]: https://github.com/nvim-lua/plenary.nvim
 [mcphub]: https://github.com/samanhappy/mcphub

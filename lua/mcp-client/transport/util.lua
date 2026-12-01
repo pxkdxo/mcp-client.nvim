@@ -1,7 +1,21 @@
 --- Shared helpers for transport modules.
 local M = {}
 
---- plenary.curl returns headers as an array of raw "Key: Value" lines
+M.DEFAULT_REQUEST_TIMEOUT_MS = 120000
+
+function M.stop_timer(timer)
+  if timer and not timer:is_closing() then
+    timer:stop()
+    timer:close()
+  end
+end
+
+--- HTTP field-name token characters (RFC 9110 tchar).
+function M.is_header_name(name)
+  return type(name) == "string" and name:match("^[%w!#$%%&'*+%-.^_`|~]+$") ~= nil
+end
+
+--- The HTTP driver returns headers as an array of raw "Key: Value" lines
 --- (not a table), since curl dumps them verbatim. Find a header by name,
 --- case-insensitively, returning its value with surrounding whitespace
 --- trimmed, or nil if absent.
@@ -20,7 +34,7 @@ function M.find_header(headers, name)
 end
 
 --- Incrementally parse Server-Sent Events delivered one line at a time --
---- matching plenary.job's `on_stdout`/`stream` callback contract, which
+--- matching the HTTP driver's `stream` callback, which
 --- already splits on "\n" and strips "\r" before invoking the callback.
 --- Feed each line via :feed_line(line); it calls
 --- on_event({event=..., data=...}) for each complete event as soon as its
@@ -36,33 +50,35 @@ end
 
 function SseParser:feed_line(line)
   if line == "" then
-    if #self._data_lines > 0 or self._event_name or self._retry ~= nil then
+    if #self._data_lines > 0 or self._event_name or self._retry ~= nil or self._id ~= nil then
       self._on_event({
         event = self._event_name,
         data = table.concat(self._data_lines, "\n"),
         retry = self._retry,
+        id = self._id,
       })
     end
     self._event_name = nil
     self._data_lines = {}
     self._retry = nil
+    self._id = nil
     return
   end
 
-  local field, value = line:match("^(%a+):%s?(.*)$")
+  local field, value = line:match("^(%a+): ?(.*)$")
   if field == "event" then
     self._event_name = value
   elseif field == "data" then
     table.insert(self._data_lines, value)
-  elseif field == "retry" then
-    -- Reconnection hint: the server's requested delay, in ms, for the
-    -- next reconnect attempt. Ignore a malformed non-integer value.
+  elseif field == "id" and not value:find("%z") then
+    self._id = value
+  elseif field == "retry" and value:match("^%d+$") then
     local ms = tonumber(value)
-    if ms then
-      self._retry = math.floor(ms)
+    if ms < math.huge then
+      self._retry = ms
     end
   end
-  -- Other fields (id:, comments starting with ":") are ignored.
+  -- Comments and extension fields carry no event data.
 end
 
 M.SseParser = SseParser
@@ -107,12 +123,6 @@ function M.describe_curl_error(curl_err)
     return "could not connect to server: " .. message
   end
   return "request to server failed: " .. message
-end
-
---- curl arguments bounding a whole request to `ms` milliseconds.
---- (plenary.curl ignores its own `timeout` option for asynchronous requests.)
-function M.max_time_args(ms)
-  return { "--max-time", string.format("%.3f", ms / 1000) }
 end
 
 --- Encode a value for an `Mcp-Name` / `Mcp-Param-*` header: verbatim when it

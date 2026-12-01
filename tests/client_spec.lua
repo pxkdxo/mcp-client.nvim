@@ -343,30 +343,31 @@ describe("client (session + reconnect + event API)", function()
     assert.is_true(q[1]:is_stopped())
   end)
 
-  it("kills the legacy stream via vim.uv.kill with the intentional-close flag set first", function()
-    -- The exit handler distinguishes an intentional close from a dropped
-    -- connection via job.user_data.intentional_close, which must be set
-    -- before vim.uv.kill() runs, or the exit handler treats the kill as an
-    -- unexpected drop and reconnects.
+  it("closes the legacy stream on intentional disconnect", function()
     local sse = ControllableSse.new()
+    local stream_closed = false
     double = HttpDouble.new({
       on_request = function(method, path, rest)
         if method == "POST" and path == "/mcp" then
           return { status = 400, body = "" }
         end
         if method == "GET" and path == "/mcp" then
-          return sse:sse_handler("/messages?sessionId=legacy-1")
+          local handler = sse:sse_handler("/messages?sessionId=legacy-1")
+          local on_stream = handler.on_stream
+          handler.on_stream = function(socket)
+            on_stream(socket)
+            socket:read_stop()
+            socket:read_start(function(err, data)
+              if err or not data then
+                stream_closed = true
+              end
+            end)
+          end
+          return handler
         end
         return sse:legacy_post(rest)
       end,
     })
-
-    local kill_calls = {}
-    local real_kill = vim.uv.kill
-    vim.uv.kill = function(pid, sig)
-      table.insert(kill_calls, { pid = pid, sig = sig })
-      return real_kill(pid, sig)
-    end
 
     local got
     client.connect({ url = double.url .. "/mcp" }, {
@@ -379,19 +380,10 @@ describe("client (session + reconnect + event API)", function()
     end))
     assert.is_nil(got.err)
     assert.are.equal("legacy_sse", got.client.transport)
-
     got.client:disconnect()
-
     assert.is_true(wait_for(function()
-      return #kill_calls >= 1
-    end, 2000))
-    vim.uv.kill = real_kill
-
-    assert.are.equal("sigterm", kill_calls[1].sig)
-    assert.are.equal("number", type(kill_calls[1].pid))
-    -- The client ends stopped with no reconnect, which only holds if the
-    -- exit handler saw the intentional-close flag that disconnect() set
-    -- before this kill.
+      return stream_closed
+    end))
     assert.is_true(got.client:is_stopped())
   end)
 

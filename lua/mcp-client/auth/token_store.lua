@@ -19,6 +19,8 @@
 ---     error message, or the status table exposed for :checkhealth.
 ---   * The file backend chmods to 0600 immediately after writing.
 
+local tls = require("mcp-client.transport.tls")
+
 local M = {}
 
 local KEYCHAIN_SERVICE = "mcp-client"
@@ -71,6 +73,7 @@ TokenStore.__index = TokenStore
 --- @param opts table
 ---   key            (string) identifies which server this token belongs to (e.g.
 ---                  the server URL or host); scopes storage so multiple servers coexist.
+---   server_url     (string|nil) additionally bind credentials to this MCP endpoint.
 ---   backend        ("keychain"|"file"|nil) force a backend; auto-detected if nil.
 ---   data_home      (string|nil) override $XDG_DATA_HOME base (tests).
 ---   command_runner (fun(argv)->{code,stdout}|nil) override the keychain CLI
@@ -79,9 +82,19 @@ TokenStore.__index = TokenStore
 function M.new(opts)
   opts = opts or {}
   assert(type(opts.key) == "string" and opts.key ~= "", "token_store: key is required")
+  local server_url = opts.server_url and assert(tls.resource_url(opts.server_url), "token_store: invalid server URL")
+  local backend = opts.backend or detect_backend()
   return setmetatable({
     key = opts.key,
-    backend = opts.backend or detect_backend(),
+    backend = backend,
+    _server_url = server_url,
+    _storage_key = server_url and ("resource-" .. vim.fn.sha256(opts.key .. "\n" .. server_url)) or safe_key(opts.key),
+    _legacy = server_url and M.new({
+      key = opts.key,
+      backend = backend,
+      data_home = opts.data_home,
+      command_runner = opts.command_runner,
+    }) or nil,
     _data_home = opts.data_home,
     _run = opts.command_runner or default_command_runner,
   }, TokenStore)
@@ -102,6 +115,8 @@ local PERSISTED_FIELDS = {
   "token_endpoint",
   "client_id",
   "resource",
+  "issuer",
+  "server_url",
 }
 
 local function serialize(token)
@@ -129,28 +144,27 @@ end
 
 function TokenStore:path()
   local dir = data_home_dir(self._data_home) .. "/mcp-client"
-  return dir .. "/token-" .. safe_key(self.key) .. ".json"
+  return dir .. "/token-" .. self._storage_key .. ".json"
 end
 
 function TokenStore:_file_save(blob)
   local path = self:path()
   local dir = vim.fn.fnamemodify(path, ":h")
-  vim.fn.mkdir(dir, "p")
-  -- Restrict the directory too, so a token file created inside it is not
-  -- listable by other users.
-  pcall(vim.loop.fs_chmod, dir, tonumber("700", 8))
-
-  -- Create the file with 0600 from the outset (open with the restrictive mode)
-  -- rather than writing world-readable then chmod'ing, to avoid a window where
-  -- the secret is readable.
-  local fd, open_err = vim.loop.fs_open(path, "w", tonumber("600", 8))
-  if not fd then
-    return false, "token_store: could not open token file for writing: " .. tostring(open_err)
+  if not (pcall(vim.fn.mkdir, dir, "p", 448)) or not vim.uv.fs_chmod(dir, 448) then
+    return false, "token_store: could not prepare the token directory"
   end
-  vim.loop.fs_write(fd, blob)
-  vim.loop.fs_close(fd)
-  -- Enforce 0600 explicitly in case the umask widened the create mode.
-  pcall(vim.loop.fs_chmod, path, tonumber("600", 8))
+  -- Install the new 0600 file atomically so other Neovim sessions see a whole
+  -- token even when a write fails or two clients refresh concurrently.
+  local fd, temp_path = vim.uv.fs_mkstemp(path .. ".XXXXXX")
+  if not fd then
+    return false, "token_store: could not create a token file"
+  end
+  local written = vim.uv.fs_write(fd, blob)
+  local closed = vim.uv.fs_close(fd)
+  if written ~= #blob or not closed or not vim.uv.fs_rename(temp_path, path) then
+    vim.uv.fs_unlink(temp_path)
+    return false, "token_store: could not save the token file"
+  end
   return true, nil
 end
 
@@ -185,7 +199,7 @@ function TokenStore:_keychain_save(blob)
     "-s",
     KEYCHAIN_SERVICE,
     "-a",
-    safe_key(self.key),
+    self._storage_key,
     "-w",
     blob,
   })
@@ -204,7 +218,7 @@ function TokenStore:_keychain_load()
     "-s",
     KEYCHAIN_SERVICE,
     "-a",
-    safe_key(self.key),
+    self._storage_key,
     "-w",
   })
   if res.code ~= 0 then
@@ -220,7 +234,7 @@ function TokenStore:_keychain_clear()
     "-s",
     KEYCHAIN_SERVICE,
     "-a",
-    safe_key(self.key),
+    self._storage_key,
   })
 end
 
@@ -237,11 +251,26 @@ function TokenStore:save(token)
     type(token) == "table" and type(token.access_token) == "string",
     "token_store: token with access_token required"
   )
+  if self._server_url then
+    local identity = token.server_url or token.resource
+    if identity and tls.resource_url(identity) ~= self._server_url then
+      return false, "token_store: token belongs to a different MCP resource"
+    end
+    token = vim.tbl_extend("force", token, { server_url = self._server_url })
+  end
   local blob = serialize(token)
   if self.backend == "keychain" then
     return self:_keychain_save(blob)
   end
   return self:_file_save(blob)
+end
+
+function TokenStore:_load_legacy()
+  local token = self._legacy and self._legacy:load()
+  if token and tls.resource_url(token.server_url or token.resource) == self._server_url then
+    token.server_url = self._server_url
+    return token
+  end
 end
 
 --- Load the persisted token result, or nil if none is stored / it is unreadable.
@@ -253,7 +282,14 @@ function TokenStore:load()
   else
     blob = self:_file_load()
   end
-  return deserialize(blob)
+  local token = deserialize(blob)
+  if not self._server_url then
+    return token
+  end
+  if token then
+    return tls.resource_url(token.server_url) == self._server_url and token or nil
+  end
+  return self:_load_legacy()
 end
 
 --- Remove any persisted token.
@@ -262,6 +298,9 @@ function TokenStore:clear()
     self:_keychain_clear()
   else
     self:_file_clear()
+  end
+  if self:_load_legacy() then
+    self._legacy:clear()
   end
 end
 
@@ -313,8 +352,12 @@ end
 --- @param token table|nil  a token result; nil clears the Authorization header
 function M.apply_to_headers(headers, token)
   assert(type(headers) == "table", "token_store.apply_to_headers: headers table required")
+  for key in pairs(headers) do
+    if key:lower() == "authorization" then
+      headers[key] = nil
+    end
+  end
   if not token or type(token.access_token) ~= "string" then
-    headers["Authorization"] = nil
     return
   end
   local scheme = token.token_type

@@ -33,16 +33,16 @@ Register only native servers whose code you trust. See |mcp-client-native|.
 ==============================================================================
 2. Installation                                           *mcp-client-install*
 
-Requirements: Neovim 0.10+, plenary.nvim, and `curl` on `PATH`.
+Requires Neovim 0.10+ and `curl` 7.55+ on `PATH` for HTTP and OAuth.
+Set `vim.g.mcp_client_curl_bin_path` to use a custom curl executable.
 
 With lazy.nvim, which calls `setup(opts)` for you: >lua
     {
       "pxkdxo/mcp-client.nvim",
-      dependencies = { "nvim-lua/plenary.nvim" },
       opts = {},
     }
 <
-With any other plugin manager, install plenary.nvim alongside this plugin and
+With any other plugin manager, install this plugin and
 call `require("mcp-client").setup({...})` from your config.
 
 `setup()` may be called again: it disconnects every client and applies the
@@ -92,13 +92,16 @@ Server config fields:
   handlers          Per-server |mcp-client-handlers|, overriding the
                     setup-wide ones key by key.
   timeout           Milliseconds allowed per connection step (10000).
+  request_timeout   Deadline in milliseconds per connected RPC (120000).
+                    Long-lived notification streams stay open until disconnect.
   discover_timeout  stdio only: milliseconds to wait for a reply to the
                     modern discovery probe before treating the server as
                     legacy (3000).
   reconnect         Backoff tuning: `initial_delay`, `max_delay`,
                     `growth_factor`, `max_attempts`.
-  auth              `{ token_store = <TokenStore> }` to supply your own
-                    store (|mcp-client-auth|).
+  auth              `token_store` for your own store, `client_id` for a
+                    pre-registered OAuth client or metadata document URL, and
+                    `scope` for default OAuth scopes (|mcp-client-auth|).
 
 A stdio server that exits unexpectedly fails its pending requests with its
 last stderr lines and is restarted within the `reconnect` limits.
@@ -185,8 +188,9 @@ A localhost HTTP server may use plain `http://` with no credential. Any other
 HTTP server must use `https://` and have a bearer token; the client refuses to
 connect otherwise. stdio servers take credentials from their environment.
 
-For each non-localhost server, `setup()` builds a token store keyed by the
-server name: the macOS keychain when available, else a 0600 JSON file under
+Set `headers.Authorization` to supply a bearer token directly. For OAuth,
+`setup()` scopes stored tokens by server name and endpoint. It uses the
+macOS keychain when available, else a 0600 JSON file under
 `$XDG_DATA_HOME/mcp-client/`. Expired tokens are refreshed automatically.
 Use |:MCPAuth| to sign in and |:MCPLogout| to remove a stored token.
 
@@ -210,6 +214,9 @@ CodeCompanion: >lua
 <
 Refresh the adapters from the autocmd in |mcp-client-events| to keep their
 tool and prompt lists current.
+
+In CodeCompanion chat, use `/mcp_resources` to choose an MCP resource and add
+its text to the draft when the read completes.
 
 ==============================================================================
 9. Commands                                              *mcp-client-commands*
@@ -263,7 +270,7 @@ Refresh an adapter when tools, prompts, or resources change: >lua
 ==============================================================================
 11. Health check                                           *mcp-client-health*
 
-`:checkhealth mcp-client` checks for plenary.nvim and `curl`, then reports
+`:checkhealth mcp-client` checks for `curl` and reports
 each server's connection (with transport and negotiated protocol), its auth
 status from redacted fields only, and the registered native servers.
 

@@ -84,6 +84,26 @@ describe("auth.token_store", function()
       assert.is_nil(file_store("never-saved"):load())
     end)
 
+    it("keeps automatic stores bound to their resource and reads matching legacy credentials", function()
+      local token = sample_token()
+      token.issuer = "https://issuer.example"
+      assert.is_true(file_store():save(token))
+
+      local function bound(url)
+        return token_store.new({ key = "server.example", backend = "file", data_home = tmp, server_url = url })
+      end
+      local matching = bound(token.resource)
+      local other = bound(token.resource .. "-other")
+      assert.are.equal(token.issuer, matching:load().issuer)
+      assert.is_nil(other:load())
+      assert.is_true(matching:save(matching:load()))
+      assert.are.equal(token.resource, matching:load().server_url)
+      assert.is_true(other:save({ access_token = "other-token" }))
+      matching:clear()
+      assert.is_nil(matching:load())
+      assert.are.equal("other-token", other:load().access_token)
+    end)
+
     it("writes the token file with 0600 permissions", function()
       local store = file_store()
       store:save(sample_token())

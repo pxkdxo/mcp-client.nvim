@@ -409,24 +409,23 @@ describe("auth/TLS for non-localhost servers", function()
         return
       end
 
-      local got
-      client.connect({
-        url = double.url,
-        name = "tls-auth",
-        headers = { ["Authorization"] = "Bearer THE-TEST-TOKEN" },
-      }, {
-        on_connect = function(c, e)
-          got = { c = c, e = e }
-        end,
+      require("mcp-client").setup({
+        token_store = { backend = "file", data_home = vim.fn.tempname() },
+        servers = {
+          ["tls-auth"] = {
+            url = double.url,
+            headers = { authorization = "Bearer THE-TEST-TOKEN" },
+          },
+        },
       })
+      local connected
       assert.is_true(
         wait_for(function()
-          return got ~= nil
+          connected = client.get_clients({ config_key = "tls-auth" })[1]
+          return connected ~= nil
         end, 8000),
         "connect to the non-localhost TLS double did not settle"
       )
-      assert.is_nil(got.e, "successful-auth connect error: " .. tostring(got.e))
-      assert.is_not_nil(got.c)
 
       -- The bearer must have reached the server over the real TLS connection.
       local reqs = double.requests()
@@ -439,7 +438,7 @@ describe("auth/TLS for non-localhost servers", function()
       end
       assert.is_true(saw_bearer, "the configured bearer token was not attached to the outbound request")
 
-      got.c:disconnect()
+      connected:disconnect()
     end)
 
     it("fail-closed against the SAME non-localhost host: https with no token is refused", function()

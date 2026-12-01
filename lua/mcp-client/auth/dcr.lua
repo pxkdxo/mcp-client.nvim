@@ -8,7 +8,7 @@
 --- discovery output into a token.
 ---
 --- Networking: register() and exchange_code_for_token() POST to the
---- authorization server via plenary.curl (never raw vim.uv -- these are
+--- authorization server via the curl driver (never raw vim.uv -- these are
 --- HTTPS calls and libuv has no TLS). Only the loopback redirect leg uses
 --- vim.uv, and that lives in redirect_listener.lua.
 ---
@@ -16,11 +16,15 @@
 --- token are never interpolated into a log line or error message here. Error
 --- paths report OAuth error *codes* (e.g. "invalid_grant") and endpoints,
 --- never token or code values.
-local curl = require("plenary.curl")
+local curl = require("mcp-client.transport.http")
 
 local discovery = require("mcp-client.auth.discovery")
 local pkce = require("mcp-client.auth.pkce")
 local RedirectListener = require("mcp-client.auth.redirect_listener")
+local tls = require("mcp-client.transport.tls")
+local protocol = require("mcp-client.protocol")
+local rpc = require("mcp-client.rpc")
+local transport_util = require("mcp-client.transport.util")
 
 local M = {}
 
@@ -64,6 +68,9 @@ end
 function M.register(opts, callback)
   assert(opts.registration_endpoint, "registration_endpoint is required")
   assert(opts.redirect_uri, "redirect_uri is required")
+  if not tls.oauth_url_allowed(opts.registration_endpoint) then
+    return callback(nil, "dynamic client registration: invalid endpoint URL")
+  end
 
   local body = vim.json.encode({
     client_name = opts.client_name or CLIENT_NAME,
@@ -148,6 +155,9 @@ end
 ---     raw            = table,        -- full decoded token response
 ---   }
 function M.exchange_code_for_token(opts, callback)
+  if not tls.oauth_url_allowed(opts.token_endpoint) then
+    return callback(nil, "token exchange: invalid endpoint URL")
+  end
   local body = form_encode({
     grant_type = "authorization_code",
     code = opts.code,
@@ -259,7 +269,7 @@ end
 ---
 --- @param opts table
 ---   server_url             (string, required) the non-localhost server MCP URL
----   client_id           (string|nil) fallback client_id when the AS has no DCR
+---   client_id           (string|nil) pre-registered client ID (or metadata document URL)
 ---   scope               (string|nil) requested scope
 ---   redirect_timeout_ms (number|nil) how long to await the redirect callback
 ---   open_url            (fun(url):boolean|nil) browser opener (injectable for tests)
@@ -268,6 +278,10 @@ end
 ---   result is the typed token-exchange result from exchange_code_for_token.
 function M.run_flow(opts, callback)
   assert(opts.server_url, "server_url is required")
+  if not tls.oauth_url_allowed(opts.server_url) then
+    return callback(nil, "discovery: expected an HTTPS MCP server URL or a loopback URL")
+  end
+  local allow_http = tls.is_localhost(opts.server_url) and tls.parse_url(opts.server_url).scheme == "http"
   local open_url = opts.open_url or default_open_url
   local prompt_for_code = opts.prompt_for_code or default_prompt_for_code
 
@@ -280,78 +294,79 @@ function M.run_flow(opts, callback)
     callback(result, err)
   end
 
-  -- Stage 1: probe the server for its 401 + WWW-Authenticate challenge to
-  -- locate the PRM document.
-  curl.get(opts.server_url, {
-    timeout = REQUEST_TIMEOUT_MS,
-    callback = vim.schedule_wrap(function(response)
-      if not response then
-        return finish(nil, "discovery: no response from server")
-      end
-
-      local prm_url
-      local transport_util = require("mcp-client.transport.util")
-      local challenge = transport_util.find_header(response.headers, "WWW-Authenticate")
-      if challenge then
-        prm_url = discovery.parse_www_authenticate(challenge)
-      end
-      prm_url = prm_url or discovery.default_prm_url(opts.server_url)
-
-      -- Stage 2: PRM -> authorization_servers.
-      discovery.fetch_protected_resource_metadata(prm_url, function(prm, prm_err)
+  local function discover(response)
+    local challenge = transport_util.find_header(response.headers, "WWW-Authenticate")
+    local advertised, scope = discovery.parse_www_authenticate(challenge)
+    discovery.fetch_protected_resource_metadata(
+      discovery.protected_resource_urls(opts.server_url, advertised),
+      function(prm, prm_err)
         if prm_err then
           return finish(nil, prm_err)
         end
-        local resource = prm.resource or opts.server_url
         local issuer = prm.authorization_servers[1]
-
-        -- Stage 3: AS metadata -> endpoints.
         discovery.fetch_authorization_server_metadata(issuer, function(as_meta, as_err)
           if as_err then
             return finish(nil, as_err)
           end
-
-          -- Stage 4: obtain a client_id via DCR, else fall back.
-          local function with_client_id(client_id)
-            M._authorize_and_exchange({
-              as_meta = as_meta,
-              client_id = client_id,
-              resource = resource,
-              scope = opts.scope,
-              redirect_timeout_ms = opts.redirect_timeout_ms,
-              open_url = open_url,
-              prompt_for_code = prompt_for_code,
-            }, finish)
+          local function authorized(token, auth_err)
+            if token then
+              token.issuer = issuer
+              token.server_url = opts.server_url
+            end
+            finish(token, auth_err)
           end
-
+          local args = {
+            as_meta = as_meta,
+            client_id = opts.client_id,
+            resource = prm.resource or opts.server_url,
+            scope = scope or opts.scope,
+            redirect_timeout_ms = opts.redirect_timeout_ms,
+            open_url = open_url,
+            prompt_for_code = prompt_for_code,
+          }
+          if opts.client_id then
+            return M._authorize_and_exchange(args, authorized)
+          end
           if as_meta.registration_endpoint then
-            -- DCR path: the listener must bind first so registration can
-            -- name the real loopback redirect_uri (its ephemeral port is
-            -- unknown until then).
-            return M._register_then_authorize({
-              as_meta = as_meta,
-              resource = resource,
-              scope = opts.scope,
-              redirect_timeout_ms = opts.redirect_timeout_ms,
-              open_url = open_url,
-              prompt_for_code = prompt_for_code,
-            }, finish)
+            return M._register_then_authorize(args, authorized)
           end
+          finish(
+            nil,
+            "client registration: authorization server has no registration_endpoint and no client_id was configured"
+          )
+        end, allow_http)
+      end,
+      allow_http
+    )
+  end
 
-          if not opts.client_id then
-            return finish(
-              nil,
-              "client registration: authorization server has no registration_endpoint "
-                .. "and no fallback client_id was configured"
-            )
-          end
-          return with_client_id(opts.client_id)
-        end)
-      end)
+  local function network_error(err)
+    finish(nil, "discovery: request to server failed: " .. (err.message or "unknown error"))
+  end
+
+  local request = protocol.discover_request({}, rpc.next_id())
+  curl.post(opts.server_url, {
+    headers = {
+      ["Content-Type"] = "application/json",
+      ["Accept"] = "application/json, text/event-stream",
+      ["Mcp-Method"] = request.method,
+      ["MCP-Protocol-Version"] = protocol.MODERN_VERSIONS[1],
+    },
+    body = vim.json.encode(request),
+    timeout = REQUEST_TIMEOUT_MS,
+    callback = vim.schedule_wrap(function(response)
+      local challenge = transport_util.find_header(response.headers, "WWW-Authenticate")
+      if challenge or (response.status ~= 404 and response.status ~= 405) then
+        return discover(response)
+      end
+      -- Older HTTP+SSE endpoints may only surface the challenge on GET.
+      curl.get(opts.server_url, {
+        timeout = REQUEST_TIMEOUT_MS,
+        callback = vim.schedule_wrap(discover),
+        on_error = vim.schedule_wrap(network_error),
+      })
     end),
-    on_error = vim.schedule_wrap(function(err)
-      finish(nil, "discovery: request to server failed: " .. (err.message or "unknown error"))
-    end),
+    on_error = vim.schedule_wrap(network_error),
   })
 end
 
@@ -361,6 +376,8 @@ function M._register_then_authorize(args, finish)
   local pkce_pair = pkce.generate()
   local listener = RedirectListener.new({
     expected_state = pkce_pair.state,
+    expected_issuer = args.as_meta.issuer,
+    require_issuer = args.as_meta.authorization_response_iss_parameter_supported,
     timeout_ms = args.redirect_timeout_ms,
     on_result = function() end, -- replaced below once we own it
   })
@@ -441,6 +458,9 @@ function M._authorize_and_exchange(args, finish)
 
     -- No browser opened: close the listener and fall back to manual entry.
     listener:close()
+    if args.as_meta.authorization_response_iss_parameter_supported then
+      return finish(nil, "authorization: this provider requires an issuer-validated browser redirect")
+    end
     local code = args.prompt_for_code(auth_url)
     if not code then
       return finish(nil, "authorization: no browser opened and no code was entered manually")
@@ -456,6 +476,8 @@ function M._authorize_and_exchange(args, finish)
   -- Fallback path: create and start our own listener now.
   listener = RedirectListener.new({
     expected_state = pkce_pair.state,
+    expected_issuer = args.as_meta.issuer,
+    require_issuer = args.as_meta.authorization_response_iss_parameter_supported,
     timeout_ms = args.redirect_timeout_ms,
     on_result = function() end,
   })

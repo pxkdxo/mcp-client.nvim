@@ -1,6 +1,5 @@
 --- Minimal raw-socket HTTP test double standing in for a remote MCP server.
---- Built on vim.uv directly since it plays the server side, not the client
---- (the plugin itself always talks to servers through plenary.curl).
+--- Uses vim.uv to serve requests from the plugin's curl driver.
 local uv = vim.uv or vim.loop
 
 local HttpDouble = {}

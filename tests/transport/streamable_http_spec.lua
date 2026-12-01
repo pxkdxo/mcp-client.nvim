@@ -141,6 +141,88 @@ describe("transport.streamable_http", function()
     client:close()
   end)
 
+  it("resumes an interrupted legacy response without repeating the POST", function()
+    local methods, resume_header, session_header = {}, nil, nil
+    local started_at, resumed_after
+    double = HttpDouble.new({
+      on_request = function(method, _, _, head)
+        table.insert(methods, method)
+        if method == "POST" then
+          started_at = vim.uv.hrtime()
+          return {
+            status = 200,
+            headers = { ["Content-Type"] = "text/event-stream" },
+            body = "id: event-1\nretry: 40\ndata:\n\n",
+          }
+        end
+        resume_header = head:lower():match("last%-event%-id: ([^\r\n]+)")
+        session_header = head:lower():match("mcp%-session%-id: ([^\r\n]+)")
+        resumed_after = (vim.uv.hrtime() - started_at) / 1000000
+        return {
+          status = 200,
+          headers = { ["Content-Type"] = "text/event-stream" },
+          body = 'data: {"jsonrpc":"2.0","id":42,"result":{"ok":true}}\n\n',
+        }
+      end,
+    })
+    local client = StreamableHttp.new({ url = double.url, session_id = "session" })
+    local reply
+    client:request({ jsonrpc = "2.0", id = 42, method = "tools/call" }, function(err, envelope)
+      reply = { err = err, envelope = envelope }
+    end)
+    assert.is_true(wait_for(function()
+      return reply ~= nil
+    end))
+    assert.is_nil(reply.err)
+    assert.is_true(reply.envelope.result.ok)
+    assert.are.same({ "POST", "GET" }, methods)
+    assert.are.equal("event-1", resume_header)
+    assert.are.equal("session", session_header)
+    assert.is_true(resumed_after >= 35)
+    client:close()
+  end)
+
+  for _, close_early in ipairs({ false, true }) do
+    it(
+      close_early and "closes a pending socket on disconnect" or "closes a pending socket at the request deadline",
+      function()
+        local received, disconnected, failure
+        double = HttpDouble.new({
+          on_request = function()
+            return {
+              status = 200,
+              sse = {},
+              on_stream = function(socket)
+                received = true
+                socket:read_stop()
+                socket:read_start(function(err, data)
+                  if err or not data then
+                    disconnected = true
+                  end
+                end)
+              end,
+            }
+          end,
+        })
+        local client = StreamableHttp.new({ url = double.url, request_timeout = 100 })
+        client:request({ jsonrpc = "2.0", id = 42, method = "tools/list" }, function(err)
+          failure = err
+        end, { long_lived = close_early })
+        assert.is_true(wait_for(function()
+          return received == true
+        end))
+        if close_early then
+          client:close()
+        end
+        assert.is_true(wait_for(function()
+          return disconnected and failure ~= nil
+        end))
+        assert.matches(close_early and "cancelled" or "timed out", failure)
+        client:close()
+      end
+    )
+  end
+
   it("does not send further requests once closed", function()
     local request_count = 0
     double = HttpDouble.new({
