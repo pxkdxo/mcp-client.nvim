@@ -224,6 +224,12 @@ describe("auth.dcr", function()
         on_request = function(method, path, rest)
           -- The server's protected resource: 401 with a PRM pointer.
           if path == "/mcp" then
+            if opts.post_only and method ~= "POST" then
+              return { status = 405 }
+            end
+            if opts.scoped_metadata then
+              return { status = 401 }
+            end
             return {
               status = 401,
               headers = {
@@ -234,18 +240,21 @@ describe("auth.dcr", function()
               body = "",
             }
           end
-          if path == "/.well-known/oauth-protected-resource" then
+          local prm_path = "/.well-known/oauth-protected-resource" .. (opts.scoped_metadata and "/mcp" or "")
+          if path == prm_path then
             return {
               status = 200,
               body = vim.json.encode({
                 resource = opts.base_url .. "/mcp",
-                authorization_servers = { opts.base_url },
+                authorization_servers = { opts.base_url .. (opts.oidc_only and "/tenant" or "") },
               }),
             }
           end
-          if path == "/.well-known/oauth-authorization-server" then
+          local issuer_path = opts.oidc_only and "/tenant/.well-known/openid-configuration"
+            or "/.well-known/oauth-authorization-server"
+          if path == issuer_path then
             local doc = {
-              issuer = opts.base_url,
+              issuer = opts.base_url .. (opts.oidc_only and "/tenant" or ""),
               authorization_endpoint = opts.base_url .. "/authorize",
               token_endpoint = opts.base_url .. "/token",
               code_challenge_methods_supported = { "S256" },
@@ -309,6 +318,8 @@ describe("auth.dcr", function()
       assert.are.equal("flow-access-token", result.access_token)
       assert.are.equal("flow-refresh-token", result.refresh_token)
       assert.are.equal(double.url .. "/mcp", result.resource)
+      assert.are.equal(double.url .. "/mcp", result.server_url)
+      assert.are.equal(double.url, result.issuer)
       assert.are.equal("dcr-client-id", result.client_id)
       -- The authorization URL carried the mandatory pieces.
       assert.matches("code_challenge=", captured_auth_url, 1, true)
@@ -345,6 +356,31 @@ describe("auth.dcr", function()
       assert.is_nil(err)
       assert.are.equal("flow-access-token", result.access_token)
       assert.are.equal("configured-fallback-client", result.client_id)
+    end)
+
+    it("authenticates with endpoint-scoped resource metadata and OIDC discovery", function()
+      local opts = { scoped_metadata = true, oidc_only = true, post_only = true }
+      double = build_double(opts)
+      opts.base_url = double.url
+      local result, err
+      dcr.run_flow({
+        server_url = double.url .. "/mcp",
+        client_id = "registered-client",
+        open_url = function()
+          return false
+        end,
+        prompt_for_code = function()
+          return "fixture-code"
+        end,
+      }, function(res, e)
+        result, err = res, e
+      end)
+      assert.is_true(wait_for(function()
+        return result ~= nil or err ~= nil
+      end))
+      assert.is_nil(err)
+      assert.are.equal(double.url .. "/tenant", result.issuer)
+      assert.are.equal("registered-client", result.client_id)
     end)
 
     it("errors when the AS omits registration and no fallback client_id is configured", function()

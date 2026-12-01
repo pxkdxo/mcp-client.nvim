@@ -64,6 +64,9 @@ local function modern(message)
       },
     })
   end
+  if message.method == "test/hang" then
+    return
+  end
   if message.method == "tools/call" then
     local responses = message.params.inputResponses
     if not responses then

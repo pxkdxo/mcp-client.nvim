@@ -80,8 +80,6 @@ local function hook_stream_job(entry, transport_client)
     end)
   end
   local job = transport_client.get_stream_job and transport_client:get_stream_job()
-  entry._job = job
-  entry._transport_for_job = transport_client
   if not job then
     return
   end
@@ -266,15 +264,19 @@ local function perform_handshake(entry, on_settled)
   entry._handshake = { on_settled }
 
   dial(entry.config, function(result, err)
+    if my_gen ~= entry._handshake_gen then
+      close_transport(result and result.client)
+      return
+    end
     -- Capture and clear the queue first so a follow-up trigger fired from a
     -- waiter's callback starts a fresh cycle rather than joining this one.
     local waiters = entry._handshake or {}
     entry._handshake = nil
 
-    if not err and result then
-      local terminal = entry._closed or entry.reconnect:state() == "disconnected"
-      local stale = my_gen ~= entry._handshake_gen
-      if terminal or stale then
+    if not err then
+      if not result then
+        err = "connection did not return a transport"
+      elseif entry._closed or entry.reconnect:state() == "disconnected" then
         close_transport(result.client)
         err = "client is closed"
         result = nil
@@ -462,14 +464,27 @@ end
 --- concurrent grants would let the first rotate the token and leave the rest
 --- presenting a now-stale refresh token, which the auth server's
 --- reuse-detection rejects with `invalid_grant`.
+local function read_stored_token(store, url)
+  local token = store:load()
+  if not token or not url then
+    return token
+  end
+  if token.server_url and tls.resource_url(token.server_url) ~= tls.resource_url(url) then
+    return nil, "stored token belongs to a different MCP resource"
+  end
+  return vim.tbl_extend("keep", token, { server_url = url })
+end
+
 local function ensure_fresh_token(entry, proceed, on_error)
   local store = entry._token_store
   if not store then
     return proceed()
   end
   local status = store:status()
+  if not status.has_token and entry._using_stored_token then
+    return on_error("stored token was removed; re-authentication required")
+  end
   if not status.has_token or not status.expired then
-    -- No stored token, or it is still valid: nothing to refresh.
     return proceed()
   end
 
@@ -484,13 +499,22 @@ local function ensure_fresh_token(entry, proceed, on_error)
   entry._refreshing = true
   entry._refresh_waiters = { { proceed = proceed, on_error = on_error } }
 
-  refresh.refresh(store:load(), function(new_token, err)
+  local token, read_err = read_stored_token(store, entry.config.url)
+  if not token then
+    entry._refresh_waiters = {}
+    entry._refreshing = false
+    return on_error(read_err or "token was removed; re-authentication required")
+  end
+  refresh.refresh(token, function(new_token, err)
     -- Drain the ENTIRE queue (every joined caller, including the originator)
     -- with this single outcome, then clear the in-flight state so a *later*
     -- expiry can trigger a fresh single-flight cycle.
     local waiters = entry._refresh_waiters
     entry._refresh_waiters = {}
     entry._refreshing = false
+    if entry._closed or entry.reconnect:state() == "disconnected" then
+      return
+    end
 
     if err then
       -- Terminal for this batch: refresh failed (revoked token, network
@@ -505,7 +529,13 @@ local function ensure_fresh_token(entry, proceed, on_error)
     -- Persist and reapply headers exactly once (the mutation is idempotent on
     -- the shared table, but there is no reason to repeat it per caller), then
     -- release every queued caller.
-    store:save(new_token)
+    local saved, save_err = store:save(new_token)
+    if saved == false then
+      for _, waiter in ipairs(waiters) do
+        waiter.on_error(save_err)
+      end
+      return
+    end
     -- Mutate the shared headers table in place so this request -- and every
     -- subsequent one, across reconnects -- carries the refreshed bearer.
     token_store.apply_to_headers(entry.config.headers, new_token)
@@ -519,20 +549,47 @@ local MAX_INPUT_ROUNDS = 10
 local LISTEN_RETRY_MS = 2000
 local LISTEN_MAX_RETRIES = 5
 
---- HTTP field-name token characters (RFC 9110 `tchar`).
-local TCHAR_PATTERN = "^[%w!#$%%&'*+%-.^_`|~]+$"
 local HEADER_PARAM_TYPES = { string = true, integer = true, boolean = true }
+local SCHEMA_CHILDREN = {
+  ["$defs"] = true,
+  definitions = true,
+  properties = true,
+  patternProperties = true,
+  dependentSchemas = true,
+  allOf = true,
+  anyOf = true,
+  oneOf = true,
+  prefixItems = true,
+}
+local SCHEMA_SINGLE = {
+  items = true,
+  additionalItems = true,
+  additionalProperties = true,
+  propertyNames = true,
+  contains = true,
+  unevaluatedItems = true,
+  unevaluatedProperties = true,
+  contentSchema = true,
+  ["not"] = true,
+  ["if"] = true,
+  ["then"] = true,
+  ["else"] = true,
+}
 
---- Count every `x-mcp-header` annotation anywhere in a schema. A table under
---- that key is a property named "x-mcp-header", not an annotation.
-local function count_annotations(node)
-  if type(node) ~= "table" then
+--- Count schema annotations, excluding literal data such as defaults and examples.
+local function count_annotations(schema)
+  if type(schema) ~= "table" then
     return 0
   end
-  local annotation = node["x-mcp-header"]
-  local count = (annotation ~= nil and type(annotation) ~= "table") and 1 or 0
-  for _, child in pairs(node) do
-    count = count + count_annotations(child)
+  local count = schema["x-mcp-header"] ~= nil and 1 or 0
+  for keyword, value in pairs(schema) do
+    if SCHEMA_CHILDREN[keyword] and type(value) == "table" then
+      for _, child in pairs(value) do
+        count = count + count_annotations(child)
+      end
+    elseif SCHEMA_SINGLE[keyword] then
+      count = count + count_annotations(value)
+    end
   end
   return count
 end
@@ -552,8 +609,8 @@ local function tool_header_specs(input_schema)
       if type(prop) == "table" then
         local prop_path = vim.list_extend(vim.deepcopy(path), { name })
         local annotation = prop["x-mcp-header"]
-        if annotation ~= nil and type(annotation) ~= "table" then
-          if type(annotation) ~= "string" or not annotation:match(TCHAR_PATTERN) then
+        if annotation ~= nil then
+          if not transport_util.is_header_name(annotation) then
             err = err or string.format("parameter %q has an invalid x-mcp-header name", name)
           elseif seen[annotation:lower()] then
             err = err or string.format("x-mcp-header %q is declared twice", annotation)
@@ -588,14 +645,23 @@ local function filter_tool_listing(entry, result)
   end
   local kept = {}
   for _, tool in ipairs(result.tools) do
-    local specs, err = tool_header_specs(type(tool) == "table" and tool.inputSchema or nil)
+    local name = type(tool) == "table" and tool.name
+    local specs, err
+    if type(name) == "string" then
+      specs, err = tool_header_specs(tool.inputSchema)
+      entry._tool_headers[name] = specs
+    end
     if specs then
-      entry._tool_headers[tool.name] = specs
       table.insert(kept, tool)
     else
       vim.schedule(function()
         vim.notify(
-          string.format("mcp-client: server %q: ignoring tool %q: %s", entry.name, tostring(tool.name), err),
+          string.format(
+            "mcp-client: server %q: ignoring tool %q: %s",
+            entry.name,
+            tostring(name),
+            err or "missing name"
+          ),
           vim.log.levels.WARN
         )
       end)
@@ -627,7 +693,11 @@ local function tool_call_headers(entry, message)
   for _, spec in ipairs(specs) do
     local value = message.params.arguments
     for _, key in ipairs(spec.path) do
-      value = type(value) == "table" and value[key] or nil
+      if type(value) ~= "table" then
+        value = nil
+        break
+      end
+      value = value[key]
     end
     if value ~= nil and value ~= vim.NIL then
       headers[spec.header] = header_value(value)
@@ -664,7 +734,7 @@ local function send_modern(entry, message, callback, round, header_retry)
     local result = type(envelope) == "table" and envelope.result or nil
     local result_type = type(result) == "table" and result.resultType or "complete"
     if result_type == "complete" then
-      if message.method == "tools/list" then
+      if message.method == "tools/list" and type(result) == "table" then
         filter_tool_listing(entry, result)
       end
       return callback(nil, envelope, response)
@@ -753,7 +823,8 @@ end
 --- Headers whose value is credential material and must never be exposed in
 --- cleartext through the public client object.
 local REDACTED_HEADER_KEYS = {
-  ["Authorization"] = true,
+  authorization = true,
+  ["proxy-authorization"] = true,
 }
 
 local REDACTED_PLACEHOLDER = "[redacted]"
@@ -768,7 +839,7 @@ local function redact_headers(headers)
   end
   local out = {}
   for k, v in pairs(headers) do
-    out[k] = REDACTED_HEADER_KEYS[k] and REDACTED_PLACEHOLDER or v
+    out[k] = REDACTED_HEADER_KEYS[k:lower()] and REDACTED_PLACEHOLDER or v
   end
   return out
 end
@@ -915,31 +986,7 @@ local function make_entry_methods(entry)
     -- reconnect, and makes is_stopped() true immediately.
     self.reconnect:on_intentional_close()
 
-    local job = self._job
-    if job then
-      job.user_data = job.user_data or {}
-      job.user_data.intentional_close = true
-      -- plenary.job sets `self.pid` to the numeric pid once started, which
-      -- shadows the `Job:pid()` method of the same name (calling `job:pid()`
-      -- then errors). Read the field directly, falling back to the method
-      -- only if it is not yet a number (e.g. before start / a test double).
-      local pid = job.pid
-      if type(pid) ~= "number" then
-        local ok, resolved = pcall(function()
-          return job:pid()
-        end)
-        pid = ok and resolved or nil
-      end
-      if type(pid) == "number" then
-        pcall(vim.uv.kill, pid, "sigterm")
-      end
-    end
-    -- Also close the transport object (idempotent; no-op if already down).
-    if self.transport_client and self.transport_client.close then
-      pcall(function()
-        self.transport_client:close()
-      end)
-    end
+    close_transport(self.transport_client)
   end
 end
 
@@ -954,13 +1001,36 @@ end
 ---   was expired -- passed through rather than re-read from `config.auth` so
 ---   the refresh-then-dial sequencing in `M.connect` has exactly one place
 ---   that decides which store applies.
+local function has_bearer(headers)
+  for key, value in pairs(headers or {}) do
+    if key:lower() == "authorization" and type(value) == "string" then
+      if value:lower():match("^bearer +%S+$") and not value:find("%c") then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+local function is_current(opts)
+  return not opts.is_current or opts.is_current()
+end
+
 local function do_connect(config, opts, store)
   -- Seed the shared config.headers table with the currently-stored bearer so
   -- the initialize handshake, the TLS gate below, and every request see it.
   -- Mutating it in place keeps auth current across reconnects.
+  local stored_token
   if store then
-    config.headers = config.headers or {}
-    token_store.apply_to_headers(config.headers, store:load())
+    config = vim.tbl_extend("force", config, { headers = vim.tbl_extend("force", {}, config.headers or {}) })
+    local read_err
+    stored_token, read_err = read_stored_token(store, config.url)
+    if read_err then
+      return opts.on_connect(nil, read_err)
+    end
+    if stored_token then
+      token_store.apply_to_headers(config.headers, stored_token)
+    end
   end
 
   -- Fail-closed gate: before opening any HTTP connection, refuse a
@@ -968,7 +1038,7 @@ local function do_connect(config, opts, store)
   -- credential, so we never emit an unauthenticated request to one.
   if config.url then
     local allowed, refusal = tls.check_connection_allowed(config.url, {
-      has_token = config.headers ~= nil and config.headers["Authorization"] ~= nil,
+      has_token = has_bearer(config.headers),
     })
     if not allowed then
       return opts.on_connect(nil, refusal)
@@ -976,20 +1046,26 @@ local function do_connect(config, opts, store)
   end
 
   dial(config, function(result, err)
-    if err then
-      return opts.on_connect(nil, err)
+    if not is_current(opts) then
+      close_transport(result and result.client)
+      return opts.on_connect(nil, "connection was superseded")
+    end
+    if err or not result then
+      return opts.on_connect(nil, err or "connection did not return a transport")
     end
 
     local id = new_id()
     local entry = {
       id = id,
       name = config.name or id,
+      config_key = opts.config_key,
       config = config,
       description = {},
       _tool_headers = {},
       -- The optional OAuth identity: when set, obj:request consults it to
       -- transparently refresh an expired token before dispatching.
       _token_store = store,
+      _using_stored_token = stored_token ~= nil,
       -- Single-flight refresh coalescing state (see ensure_fresh_token):
       -- `_refreshing` is the in-flight flag; `_refresh_waiters` is the queue of
       -- `{ proceed, on_error }` pairs resolved together when that grant settles.
@@ -1026,7 +1102,8 @@ local function do_connect(config, opts, store)
         fire_event("MCPAttach", { client_id = id, server = entry.name })
       end,
       on_disconnected = function()
-        fail_in_flight(entry, "client disconnected: reconnect attempts exhausted")
+        local reason = entry._closed and "client disconnected" or "client disconnected: reconnect attempts exhausted"
+        fail_in_flight(entry, reason)
         fire_event("MCPDetach", { client_id = id, server = entry.name })
       end,
     }))
@@ -1069,20 +1146,39 @@ function M.connect(config, opts)
   assert(has_url ~= has_command, "exactly one of config.url or config.command is required")
   opts = opts or {}
   assert(type(opts.on_connect) == "function", "opts.on_connect is required")
+  if config.request_timeout ~= nil then
+    assert(
+      type(config.request_timeout) == "number" and config.request_timeout >= 1 and config.request_timeout < math.huge,
+      "config.request_timeout must be a positive number of milliseconds"
+    )
+  end
+  if not is_current(opts) then
+    return opts.on_connect(nil, "connection was superseded")
+  end
 
   local store = config.auth and config.auth.token_store or nil
 
   -- Refresh a stored-but-expired token before dialing: dialing with an
   -- expired token as-is gets a 401 that surfaces as a bare, unrecoverable
   -- connect failure, even though the refresh token here would likely work.
-  if store then
+  if store and (not config.url or tls.oauth_url_allowed(config.url)) then
     local status = store:status()
     if status.has_token and status.expired then
-      return refresh.refresh(store:load(), function(new_token, err)
+      local token, read_err = read_stored_token(store, config.url)
+      if not token then
+        return opts.on_connect(nil, read_err or "token was removed; re-authentication required")
+      end
+      return refresh.refresh(token, function(new_token, err)
+        if not is_current(opts) then
+          return opts.on_connect(nil, "connection was superseded")
+        end
         if err then
           return opts.on_connect(nil, string.format("stored token is expired and refresh failed: %s", tostring(err)))
         end
-        store:save(new_token)
+        local saved, save_err = store:save(new_token)
+        if saved == false then
+          return opts.on_connect(nil, save_err)
+        end
         do_connect(config, opts, store)
       end)
     end
@@ -1109,6 +1205,7 @@ function M.register_native(client_object)
   registry[client_object.id] = {
     id = client_object.id,
     name = client_object.name,
+    config_key = client_object.config_key,
     object = client_object,
     -- `_reset_registry` calls `entry:intentional_close()` unconditionally
     -- on every registered entry; a native entry has no transport/job to
@@ -1136,6 +1233,9 @@ function M.get_clients(filter)
       ok = false
     end
     if filter.name ~= nil and entry.name ~= filter.name then
+      ok = false
+    end
+    if filter.config_key ~= nil and entry.config_key ~= filter.config_key then
       ok = false
     end
     if ok then

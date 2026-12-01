@@ -13,11 +13,12 @@
 ---    expect an `endpoint` event, then run `initialize` over that transport.
 --- Every legacy path validates the negotiated version and sends
 --- `notifications/initialized` before the connection is handed back.
-local curl = require("plenary.curl")
+local curl = require("mcp-client.transport.http")
 
 local StreamableHttp = require("mcp-client.transport.streamable_http")
 local LegacySse = require("mcp-client.transport.legacy_sse")
 local transport_util = require("mcp-client.transport.util")
+local tls = require("mcp-client.transport.tls")
 local protocol = require("mcp-client.protocol")
 local rpc = require("mcp-client.rpc")
 
@@ -25,16 +26,6 @@ local M = {}
 
 local DEFAULT_TIMEOUT_MS = 10000
 local FALLBACK_STATUSES = { [400] = true, [404] = true, [405] = true }
-
---- Resolve a (possibly relative) `endpoint` SSE event's data against the
---- origin of the URL the stream was opened on.
-local function resolve_endpoint(stream_url, endpoint)
-  if endpoint:match("^https?://") then
-    return endpoint
-  end
-  local origin = stream_url:match("^(https?://[^/]+)")
-  return origin .. (endpoint:sub(1, 1) == "/" and endpoint or ("/" .. endpoint))
-end
 
 --- Finish a legacy handshake on `client`: validate the InitializeResult,
 --- send `notifications/initialized`, and build the connection result.
@@ -101,11 +92,20 @@ local function discover_legacy_sse(opts, on_done)
   end
 
   local discovery_parser = LegacySse.SseParser.new(function(event)
-    if legacy_client or event.event ~= "endpoint" then
+    if settled or legacy_client or event.event ~= "endpoint" then
       return
     end
-    local endpoint = resolve_endpoint(url, event.data)
-    legacy_client = LegacySse.new({ stream_url = url, endpoint = endpoint, headers = headers, job = job })
+    local endpoint = tls.same_origin_endpoint(url, event.data)
+    if not endpoint then
+      return finish(nil, "legacy SSE message endpoint must have the same origin as the configured URL")
+    end
+    legacy_client = LegacySse.new({
+      stream_url = url,
+      endpoint = endpoint,
+      headers = headers,
+      job = job,
+      request_timeout = opts.config.request_timeout,
+    })
     legacy_client:attach_parser()
     legacy_client:request(protocol.initialize_request(opts.config, rpc.next_id()), function(err, decoded)
       if settled then
@@ -124,7 +124,7 @@ local function discover_legacy_sse(opts, on_done)
   end, opts.timeout)
 
   job = curl.get(url, {
-    raw = { "-N" },
+    capture_body = false,
     headers = vim.tbl_extend("force", { ["Accept"] = "text/event-stream" }, headers),
     stream = vim.schedule_wrap(function(err, line)
       if err or not line then
@@ -149,10 +149,15 @@ local function discover_legacy_sse(opts, on_done)
 end
 
 local function connect_legacy(opts, on_done)
-  local client = StreamableHttp.new({ url = opts.url, headers = opts.headers, era = "legacy" })
+  local client = StreamableHttp.new({
+    url = opts.url,
+    headers = opts.headers,
+    era = "legacy",
+    request_timeout = opts.config.request_timeout,
+  })
   client:request(protocol.initialize_request(opts.config, rpc.next_id()), function(err, decoded, response)
     if response == nil then
-      return on_done(nil, err)
+      return on_done(nil, err or "initialize did not return HTTP response metadata")
     end
     if response.status >= 200 and response.status < 300 then
       return complete_legacy(client, decoded, { transport = "streamable_http" }, on_done)
@@ -161,7 +166,7 @@ local function connect_legacy(opts, on_done)
       return discover_legacy_sse(opts, on_done)
     end
     on_done(nil, string.format("server returned unexpected status %d for InitializeRequest: %s", response.status, err))
-  end, { timeout = opts.timeout })
+  end, { timeout = opts.timeout, wait_for_http = true })
 end
 
 local function probe_modern(opts, version, retried, on_done)
@@ -170,9 +175,10 @@ local function probe_modern(opts, version, retried, on_done)
     headers = opts.headers,
     era = "modern",
     protocol_version = version,
+    request_timeout = opts.config.request_timeout,
   })
   client:request(protocol.discover_request(opts.config, rpc.next_id(), version), function(err, decoded, response)
-    if protocol.is_discover_result(decoded) then
+    if response and response.status >= 200 and response.status < 300 and protocol.is_discover_result(decoded) then
       local supported = decoded.result.supportedVersions
       local negotiated = protocol.pick_modern_version(supported)
       if not negotiated then
@@ -213,13 +219,13 @@ local function probe_modern(opts, version, retried, on_done)
     end
 
     if response == nil then
-      return on_done(nil, err)
+      return on_done(nil, err or "server/discover did not return HTTP response metadata")
     end
     if (response.status >= 200 and response.status < 300) or FALLBACK_STATUSES[response.status] then
       return connect_legacy(opts, on_done)
     end
     on_done(nil, string.format("server returned unexpected status %d: %s", response.status, err))
-  end, { timeout = opts.timeout })
+  end, { timeout = opts.timeout, wait_for_http = true })
 end
 
 --- @param opts table

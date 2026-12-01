@@ -1,6 +1,6 @@
 --- Fail-closed transport-security gate.
 ---
---- This module does not implement TLS itself; plenary.curl's underlying curl
+--- This module does not implement TLS itself; the curl
 --- process performs the handshake and certificate verification. Its sole job
 --- is a pre-connection policy check: before a connection to a non-localhost
 --- server is opened, refuse it outright unless the URL uses https:// AND a
@@ -17,39 +17,85 @@ local M = {}
 local LOCALHOST_HOSTS = {
   ["localhost"] = true,
   ["127.0.0.1"] = true,
-  ["::1"] = true,
   ["[::1]"] = true,
   ["0.0.0.0"] = true,
 }
 
---- Extract the scheme (lowercased) and host (lowercased, port stripped) from a
---- URL. Returns scheme, host. Host is the bracketed form for IPv6 (e.g.
---- "[::1]") so it can be matched against LOCALHOST_HOSTS directly.
-local function parse_url(url)
-  local scheme = url:match("^(%a[%w+.-]*)://")
-  scheme = scheme and scheme:lower() or nil
+local DEFAULT_PORT = { http = 80, https = 443 }
 
-  local authority = url:match("^%a[%w+.-]*://([^/]*)") or ""
-  -- Strip userinfo (user:pass@) if present.
-  authority = authority:gsub("^[^@]*@", "")
-
-  local host
-  local bracketed = authority:match("^(%[[^%]]*%])")
-  if bracketed then
-    host = bracketed -- IPv6 literal, keep the brackets
-  else
-    host = authority:match("^([^:]*)")
+--- Parse an HTTP origin and keep the request path and query as supplied.
+function M.parse_url(url)
+  if type(url) ~= "string" or url:find("[%s%c\\#]") then
+    return nil
   end
-  host = host and host:lower() or ""
-  return scheme, host
+  local scheme, authority, suffix = url:match("^(%a+)://([^/?]+)(.*)$")
+  scheme = scheme and scheme:lower()
+  local default_port = DEFAULT_PORT[scheme]
+  if not default_port then
+    return nil
+  end
+
+  local host, port
+  if authority:sub(1, 1) == "[" then
+    host, port = authority:match("^(%[[%x:.]+%])(.*)$")
+  else
+    host, port = authority:match("^([%w._%-]+)(.*)$")
+  end
+  if not host or (port ~= "" and not port:match("^:%d+$")) then
+    return nil
+  end
+  port = port == "" and default_port or tonumber(port:sub(2))
+  if port < 1 or port > 65535 then
+    return nil
+  end
+  host = host:lower()
+  local origin = scheme .. "://" .. host .. (port == default_port and "" or (":" .. port))
+  local path, query = suffix:match("^([^?]*)(.*)$")
+  return { scheme = scheme, host = host, origin = origin, path = path, query = query }
+end
+
+function M.resource_url(url)
+  local parts = M.parse_url(url)
+  if parts then
+    return parts.origin .. (parts.path == "/" and "" or parts.path) .. parts.query
+  end
+end
+
+--- Resolve the legacy SSE message endpoint within the original HTTP origin.
+function M.same_origin_endpoint(stream_url, endpoint)
+  local base = M.parse_url(stream_url)
+  if not base or type(endpoint) ~= "string" or endpoint == "" then
+    return nil
+  end
+  local resolved = endpoint
+  if endpoint:sub(1, 2) == "//" then
+    resolved = base.scheme .. ":" .. endpoint
+  elseif not endpoint:match("^%a[%w+.-]*:") then
+    if endpoint:sub(1, 1) == "/" then
+      resolved = base.origin .. endpoint
+    elseif endpoint:sub(1, 1) == "?" then
+      resolved = base.origin .. base.path .. endpoint
+    else
+      resolved = base.origin .. (base.path:match("^(.*/)") or "/") .. endpoint
+    end
+  end
+  local target = M.parse_url(resolved)
+  return target and target.origin == base.origin and resolved or nil
+end
+
+--- Browser and back-channel OAuth endpoints require HTTPS. Explicit loopback
+--- HTTP configurations can also use loopback HTTP for local providers.
+function M.oauth_url_allowed(url, allow_http)
+  local parts = M.parse_url(url)
+  return parts ~= nil and (parts.scheme == "https" or (allow_http ~= false and LOCALHOST_HOSTS[parts.host] == true))
 end
 
 --- Is this URL's host one of the canonical loopback identifiers?
 --- @param url string
 --- @return boolean
 function M.is_localhost(url)
-  local _, host = parse_url(url)
-  return LOCALHOST_HOSTS[host] == true
+  local parts = M.parse_url(url)
+  return parts ~= nil and LOCALHOST_HOSTS[parts.host] == true
 end
 
 --- Decide whether a connection to `url` is allowed.
@@ -67,8 +113,8 @@ function M.check_connection_allowed(url, token_status)
     return true, nil
   end
 
-  local scheme = parse_url(url)
-  local has_tls = scheme == "https"
+  local parts = M.parse_url(url)
+  local has_tls = parts ~= nil and parts.scheme == "https"
   local has_token = token_status ~= nil and token_status.has_token == true
 
   if has_tls and has_token then

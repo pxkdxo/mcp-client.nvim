@@ -1,6 +1,6 @@
 --- OAuth 2.1 loopback redirect listener (RFC 8252 §7.3).
 ---
---- Hand-rolls HTTP on vim.uv instead of going through plenary.curl: the
+--- Hand-rolls HTTP on vim.uv instead of going through curl: the
 --- authorization-code redirect leg is plaintext loopback by design (the
 --- authorization server redirects the browser to
 --- http://127.0.0.1:<port>/callback), so there is no TLS involved and no
@@ -57,6 +57,8 @@ function RedirectListener.new(opts)
 
   return setmetatable({
     _expected_state = opts.expected_state,
+    _expected_issuer = opts.expected_issuer,
+    _require_issuer = opts.require_issuer,
     _on_result = opts.on_result,
     _timeout_ms = opts.timeout_ms or DEFAULT_TIMEOUT_MS,
     _done = false,
@@ -185,6 +187,9 @@ function RedirectListener:_handle_callback(path)
   if params.state ~= self._expected_state then
     return self:_finish({ err = "authorization redirect rejected: state parameter did not match" })
   end
+  if self._expected_issuer and (params.iss ~= nil or self._require_issuer) and params.iss ~= self._expected_issuer then
+    return self:_finish({ err = "authorization redirect rejected: issuer parameter did not match" })
+  end
 
   -- Past the state gate, an AS may redirect back with an OAuth error
   -- instead of a code (RFC 6749 §4.1.2.1). The error code is safe to
@@ -210,7 +215,10 @@ function RedirectListener:_finish(result)
   end
   self._done = true
   self:_teardown()
-  self._on_result(result)
+  local on_result = self._on_result
+  vim.schedule(function()
+    on_result(result)
+  end)
 end
 
 function RedirectListener:_teardown()

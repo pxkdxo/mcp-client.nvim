@@ -97,7 +97,6 @@ describe("adapters.avante (custom_tools translation)", function()
     local source = f:read("*a")
     f:close()
     assert.is_nil(source:match('require%(%s*"mcp%-client%.transport'))
-    assert.is_nil(source:match("plenary%.job"))
     assert.is_nil(source:match("[Jj]ob:pid"))
     assert.is_nil(source:match("vim%.uv%.kill"))
   end)
@@ -683,6 +682,17 @@ describe("adapters.avante (fix: real Avante config wiring)", function()
     client._reset_registry()
     package.loaded["avante.config"] = nil
     package.loaded["mcp-client.adapters.avante"] = nil
+  end)
+
+  it("publishes remote prompts after one refresh and one asynchronous response", function()
+    make_remote_prompt_double("remote", { { name = "greet" } }, function() end)
+    local adapter = require("mcp-client.adapters.avante")
+    adapter.refresh()
+    assert.are.equal(0, #fake_avante_config.slash_commands)
+    assert.is_true(vim.wait(300, function()
+      return #fake_avante_config.slash_commands == 1
+    end))
+    assert.are.equal("mcp:remote:greet", fake_avante_config.slash_commands[1].name)
   end)
 
   it(

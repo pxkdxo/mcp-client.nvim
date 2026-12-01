@@ -11,7 +11,8 @@
 --- Secrets (access token, refresh token) never appear in a log line or error
 --- message; error paths report the token endpoint's OAuth error *code* only.
 
-local curl = require("plenary.curl")
+local curl = require("mcp-client.transport.http")
+local tls = require("mcp-client.transport.tls")
 
 local M = {}
 
@@ -62,6 +63,11 @@ function M.refresh(token, callback)
   end
   if type(token.token_endpoint) ~= "string" or token.token_endpoint == "" then
     return callback(nil, "token refresh: re-authentication required (no token endpoint recorded for this token)")
+  end
+  local server = tls.parse_url(token.server_url)
+  local allow_http = not server or (server.scheme == "http" and tls.is_localhost(token.server_url))
+  if not tls.oauth_url_allowed(token.token_endpoint, allow_http) then
+    return callback(nil, "token refresh: re-authentication required (invalid token endpoint URL)")
   end
 
   local params = {
@@ -125,6 +131,8 @@ function M.refresh(token, callback)
         token_endpoint = token.token_endpoint,
         client_id = token.client_id,
         resource = token.resource,
+        issuer = token.issuer,
+        server_url = token.server_url,
         raw = decoded,
       }, nil)
     end),

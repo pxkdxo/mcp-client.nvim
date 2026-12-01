@@ -109,7 +109,6 @@ describe("adapters.codecompanion (extension: tool + editor_context translation)"
     local source = f:read("*a")
     f:close()
     assert.is_nil(source:match('require%(%s*"mcp%-client%.transport'))
-    assert.is_nil(source:match("plenary%.job"))
     assert.is_nil(source:match("[Jj]ob:pid"))
     assert.is_nil(source:match("vim%.uv%.kill"))
   end)
@@ -339,68 +338,50 @@ describe("adapters.codecompanion (extension: tool + editor_context translation)"
     assert.matches("hello from example%-native", content)
   end)
 
-  it(
-    "edge case: resource bridging via editor_context against a remote client documents CodeCompanion's real gap "
-      .. "(no async completion path) rather than silently working around it",
-    function()
-      local stopped = false
-      local obj = { name = "remote-resources" }
-      function obj:is_stopped()
-        return stopped
-      end
-      function obj:request(rpc_message, callback)
-        if stopped then
-          return callback("client is disconnected", nil, nil)
-        end
-        vim.schedule(function()
-          if rpc_message.method == "resources/list" then
-            return callback(nil, { resources = { { uri = "remote://thing" } } }, nil)
-          elseif rpc_message.method == "resources/read" then
-            return callback(nil, { content = { { type = "text", text = "remote content" } } }, nil)
-          end
-          return callback("unsupported method: " .. tostring(rpc_message.method), nil, nil)
-        end)
-      end
-      function obj:notify(_rpc_message) end
-      function obj:disconnect()
-        stopped = true
-      end
-      client.register_native(obj)
-
-      local codecompanion_adapter = require("mcp-client.adapters.codecompanion")
-      codecompanion_adapter.setup({})
-
-      local editor_context = fake_config.interactions.shared.editor_context
-      local entry_key
-      for key in pairs(editor_context) do
-        if key ~= "opts" and key:match("remote%-resources$") then
-          entry_key = key
-        end
-      end
-      assert.is_not_nil(entry_key)
-      local entry = editor_context[entry_key]
-
-      -- editor_context's callback contract is synchronous-only. The
-      -- remote client's resources/list reply has not landed yet, so
-      -- this must resolve to the "no resources currently available"
-      -- placeholder rather than error or hang.
-      local content = entry.callback({})
-      assert.is_string(content)
-      assert.matches("No resources currently available", content)
-
-      -- Once the deferred resources/list reply lands and a refresh is
-      -- triggered, the same synchronous callback now serves
-      -- cached-but-real content.
-      vim.wait(200, function()
-        codecompanion_adapter.exports.refresh()
-        local refreshed = fake_config.interactions.shared.editor_context[entry_key].callback({})
-        return refreshed:match("remote://thing") ~= nil
-      end)
-
-      local refreshed_content = fake_config.interactions.shared.editor_context[entry_key].callback({})
-      assert.matches("remote://thing", refreshed_content)
+  it("reads a selected remote resource and adds it to the chat draft asynchronously", function()
+    local obj = { name = "remote-resources" }
+    function obj:is_stopped()
+      return false
     end
-  )
+    function obj:request(message, callback)
+      vim.schedule(function()
+        if message.method == "resources/list" then
+          return callback(nil, { resources = { { uri = "remote://thing" } } })
+        elseif message.method == "resources/read" then
+          assert.are.equal("remote://thing", message.params.uri)
+          return callback(nil, { contents = { { uri = "remote://thing", text = "remote content" } } })
+        end
+        callback("unsupported method")
+      end)
+    end
+    function obj:disconnect() end
+    client.register_native(obj)
+
+    require("mcp-client.adapters.codecompanion").setup()
+    local slash_commands = fake_config.interactions.chat.slash_commands
+    assert.is_true(vim.wait(300, function()
+      return slash_commands.mcp_resources ~= nil
+    end))
+    local text
+    local select = vim.ui.select
+    vim.ui.select = function(choices, _, callback)
+      callback(choices[1])
+    end
+    local ok, err = pcall(slash_commands.mcp_resources.callback, {
+      prompt = {
+        add = function(_, data)
+          text = data.content
+        end,
+      },
+    })
+    vim.ui.select = select
+    assert.is_true(ok, err)
+    assert.is_nil(text)
+    assert.is_true(vim.wait(300, function()
+      return text ~= nil
+    end))
+    assert.are.equal("### remote://thing\nremote content", text)
+  end)
 
   it("edge case: zero connected clients means no tools or editor_context entries, not an error", function()
     local codecompanion_adapter = require("mcp-client.adapters.codecompanion")

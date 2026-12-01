@@ -124,7 +124,7 @@ describe("auth.discovery", function()
             return {
               status = 200,
               body = vim.json.encode({
-                issuer = "https://as.example",
+                issuer = double.url,
                 authorization_endpoint = "https://as.example/authorize",
                 token_endpoint = "https://as.example/token",
                 registration_endpoint = "https://as.example/register",
@@ -157,7 +157,7 @@ describe("auth.discovery", function()
             return {
               status = 200,
               body = vim.json.encode({
-                issuer = "https://as.example",
+                issuer = double.url,
                 authorization_endpoint = "https://as.example/authorize",
                 token_endpoint = "https://as.example/token",
               }),
@@ -183,7 +183,7 @@ describe("auth.discovery", function()
     it("errors when the AS metadata lacks required endpoints", function()
       double = HttpDouble.new({
         on_request = function()
-          return { status = 200, body = vim.json.encode({ issuer = "https://as.example" }) }
+          return { status = 200, body = vim.json.encode({ issuer = double.url }) }
         end,
       })
 

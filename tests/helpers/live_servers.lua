@@ -4,7 +4,7 @@
 --- MCP_CLIENT_LIVE=1 is set, so the default suite never depends on local
 --- server processes. When opted in, the specs still skip -- with a clear
 --- reason -- rather than hard-fail if an endpoint is unreachable.
-local curl = require("plenary.curl")
+local http = require("mcp-client.transport.http")
 
 local M = {}
 
@@ -15,27 +15,39 @@ M.SAMANHAPPY_BASE_URL = "http://localhost:3000"
 
 local PROBE_TIMEOUT_MS = 750
 
---- Treats any HTTP response (even 4xx/5xx) as "reachable" -- only a connection
---- failure or timeout means the process isn't there. Swallows all errors into
---- `false` so a probe can never itself fail a spec.
---- @param url string
---- @return boolean reachable
-local function http_answers(url)
+--- Returns a status for any HTTP response, including 4xx and 5xx.
+local function probe(request, url, opts)
   if vim.env.MCP_CLIENT_LIVE ~= "1" then
-    return false
+    return nil
   end
-  local ok, response = pcall(function()
-    return curl.get(url, { timeout = PROBE_TIMEOUT_MS })
-  end)
-  if not ok or not response then
-    return false
+  local done, status = false, nil
+  opts = opts or {}
+  opts.timeout = PROBE_TIMEOUT_MS
+  opts.callback = function(response)
+    status = response.status
+    done = true
   end
-  return type(response.status) == "number" and response.status >= 100
+  opts.on_error = function()
+    done = true
+  end
+  local ok, job = pcall(request, url, opts)
+  if not ok then
+    return nil
+  end
+  if not vim.wait(PROBE_TIMEOUT_MS + 250, function()
+    return done
+  end) then
+    job:shutdown()
+    return nil
+  end
+  if type(status) == "number" and status >= 100 then
+    return status
+  end
 end
 
 --- @return boolean
 function M.ravitemer_reachable()
-  return http_answers(M.RAVITEMER_HEALTH_URL)
+  return probe(http.get, M.RAVITEMER_HEALTH_URL) ~= nil
 end
 
 --- Probes the dashboard SPA root, not the MCP endpoint itself -- a reachable
@@ -43,7 +55,7 @@ end
 --- samanhappy_mcp_reachable below).
 --- @return boolean
 function M.samanhappy_reachable()
-  return http_answers(M.SAMANHAPPY_BASE_URL .. "/")
+  return probe(http.get, M.SAMANHAPPY_BASE_URL .. "/") ~= nil
 end
 
 --- samanhappy/mcphub only mounts its MCP routes (`/mcp/:group`, `/sse/:group`,
@@ -56,22 +68,16 @@ function M.samanhappy_mcp_reachable()
   if not M.samanhappy_reachable() then
     return false
   end
-  local ok, response = pcall(function()
-    return curl.post(M.SAMANHAPPY_BASE_URL .. "/mcp/$smart", {
-      timeout = PROBE_TIMEOUT_MS,
-      headers = { ["Content-Type"] = "application/json", ["Accept"] = "application/json, text/event-stream" },
-      body = vim.json.encode({
-        jsonrpc = "2.0",
-        id = 1,
-        method = "initialize",
-        params = vim.empty_dict(),
-      }),
-    })
-  end)
-  if not ok or not response or type(response.status) ~= "number" then
-    return false
-  end
-  return response.status ~= 404
+  local status = probe(http.post, M.SAMANHAPPY_BASE_URL .. "/mcp/$smart", {
+    headers = { ["Content-Type"] = "application/json", ["Accept"] = "application/json, text/event-stream" },
+    body = vim.json.encode({
+      jsonrpc = "2.0",
+      id = 1,
+      method = "initialize",
+      params = vim.empty_dict(),
+    }),
+  })
+  return status ~= nil and status ~= 404
 end
 
 return M

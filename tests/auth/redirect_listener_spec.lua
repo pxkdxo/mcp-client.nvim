@@ -23,17 +23,19 @@ describe("auth.redirect_listener", function()
     assert.are.equal(string.format("http://127.0.0.1:%d/callback", listener.port), listener.redirect_uri)
   end)
 
-  it("captures the authorization code when state matches", function()
+  it("captures the authorization code when state and required issuer match", function()
     local result
     listener = RedirectListener.new({
       expected_state = "expected-state",
+      expected_issuer = "https://issuer.example",
+      require_issuer = true,
       on_result = function(res)
         result = res
       end,
     })
     assert.is_true(listener:start())
 
-    http_get(listener.port, "/callback?code=the-auth-code&state=expected-state")
+    http_get(listener.port, "/callback?code=the-auth-code&state=expected-state&iss=https%3A%2F%2Fissuer.example")
 
     assert.is_true(wait_for(function()
       return result ~= nil

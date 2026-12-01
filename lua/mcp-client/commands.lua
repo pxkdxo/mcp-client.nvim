@@ -42,24 +42,9 @@ local M = {}
 --- other's token save and registry teardown/reconnect.
 local in_flight = {}
 
---- Whether `name` is also a registered native server's name.
-local function names_native(name)
-  return vim.tbl_contains(config().state().native_servers, name)
-end
-
---- Disconnect and forget every live remote client for `name`, so a
---- replacement connection never coexists with the one it replaces and
---- `get_clients({ name = name })` cannot return the stale entry.
----
---- The registry is shared with native servers and a client object does not
---- say which kind it is, so nothing is torn down when `name` also names a
---- native server: that would destroy it with nothing to bring it back. The
---- cost in that collision is a stale duplicate remote entry.
+--- Disconnect clients managed under this config key.
 local function teardown(name)
-  if names_native(name) then
-    return
-  end
-  for _, live_client in ipairs(mcp_client().get_clients({ name = name })) do
+  for _, live_client in ipairs(mcp_client().get_clients({ config_key = name })) do
     live_client:disconnect()
     mcp_client()._forget(live_client.id)
   end
@@ -73,15 +58,22 @@ local reconnecting = {}
 --- its retained `connect_config`. `on_done(err)` reports the new connection,
 --- or that a reconnect of this server is already in progress.
 local function reconnect_server(name, on_done)
-  if reconnecting[name] then
+  if reconnecting[name] and reconnecting[name]() then
     return on_done("a reconnect is already in progress")
   end
-  reconnecting[name] = true
+  local is_current = config()._begin_connection(name)
+  reconnecting[name] = is_current
   teardown(name)
   mcp_client().connect(config()._connect_config(name), {
+    config_key = name,
+    is_current = is_current,
     on_connect = function(_, err)
-      reconnecting[name] = nil
-      on_done(err)
+      if reconnecting[name] == is_current then
+        reconnecting[name] = nil
+      end
+      if is_current() then
+        on_done(err)
+      end
     end,
   })
 end
@@ -120,39 +112,58 @@ end
 --- only the server name and error strings.
 --- @param name string  a server name already validated by resolve_target
 function M.authenticate(name)
-  if in_flight[name] then
+  local record = config().get_hub(name)
+  local connect_config = config()._connect_config(name)
+  if not record or not record.token_store or not record.url then
+    return vim.notify(string.format("mcp-client: %q has no OAuth server configured.", name), vim.log.levels.WARN)
+  end
+  if in_flight[name] and in_flight[name].config == connect_config then
     vim.notify(string.format("mcp-client: authentication for %q is already in progress.", name), vim.log.levels.WARN)
     return
   end
-  in_flight[name] = true
+  local auth = { config = connect_config }
+  in_flight[name] = auth
 
-  local record = config().get_hub(name)
-
-  dcr().run_flow({ server_url = record.url }, function(token, err)
-    if err then
-      in_flight[name] = nil
-      vim.notify(string.format("mcp-client: authentication for %q failed: %s", name, err), vim.log.levels.WARN)
-      return
-    end
-
-    record.token_store:save(token)
-
-    reconnect_server(name, function(connect_err)
-      in_flight[name] = nil
-      if connect_err then
-        vim.notify(
-          string.format(
-            "mcp-client: authenticated %q and saved the new token, but reconnecting failed: %s",
-            name,
-            connect_err
-          ),
-          vim.log.levels.WARN
-        )
+  local settings = connect_config and connect_config.auth or {}
+  dcr().run_flow(
+    { server_url = record.url, client_id = settings.client_id, scope = settings.scope },
+    function(token, err)
+      if in_flight[name] ~= auth or config()._connect_config(name) ~= connect_config then
         return
       end
-      vim.notify(string.format("mcp-client: authenticated and reconnected %q.", name), vim.log.levels.INFO)
-    end)
-  end)
+      if err then
+        in_flight[name] = nil
+        vim.notify(string.format("mcp-client: authentication for %q failed: %s", name, err), vim.log.levels.WARN)
+        return
+      end
+
+      local saved, save_err = record.token_store:save(token)
+      if saved == false then
+        in_flight[name] = nil
+        return vim.notify(
+          string.format("mcp-client: could not save credentials for %q: %s", name, save_err),
+          vim.log.levels.WARN
+        )
+      end
+
+      config()._invalidate_connection(name)
+      reconnect_server(name, function(connect_err)
+        in_flight[name] = nil
+        if connect_err then
+          vim.notify(
+            string.format(
+              "mcp-client: authenticated %q and saved the new token, but reconnecting failed: %s",
+              name,
+              connect_err
+            ),
+            vim.log.levels.WARN
+          )
+          return
+        end
+        vim.notify(string.format("mcp-client: authenticated and reconnected %q.", name), vim.log.levels.INFO)
+      end)
+    end
+  )
 end
 
 --- Whether a server record has a token_store at all. Does not consider
@@ -323,6 +334,8 @@ function M.logout(name)
     )
   end
   record.token_store:clear()
+  in_flight[name] = nil
+  config()._invalidate_connection(name)
   teardown(name)
   vim.notify(
     string.format("mcp-client: signed out of %q and deleted its stored token; :MCPAuth %s signs in again.", name, name),
@@ -332,12 +345,7 @@ end
 
 --- The live remote client for a configured server, if any.
 local function live_remote(name)
-  if names_native(name) then
-    return nil
-  end
-  for _, live_client in ipairs(mcp_client().get_clients({ name = name })) do
-    return live_client
-  end
+  return mcp_client().get_clients({ config_key = name })[1]
 end
 
 local function auth_line(name, store)

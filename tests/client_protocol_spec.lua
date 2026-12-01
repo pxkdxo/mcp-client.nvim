@@ -170,6 +170,7 @@ describe("client protocol behavior over HTTP", function()
                     properties = {
                       region = { type = "string", ["x-mcp-header"] = "Region" },
                       limit = { type = "integer", ["x-mcp-header"] = "Limit" },
+                      flag = { type = "boolean", ["x-mcp-header"] = "Feature_Flag" },
                       query = { type = "string" },
                     },
                   },
@@ -179,6 +180,13 @@ describe("client protocol behavior over HTTP", function()
                   inputSchema = {
                     type = "object",
                     properties = { ratio = { type = "number", ["x-mcp-header"] = "Ratio" } },
+                  },
+                },
+                {
+                  name = "broken_array_annotation",
+                  inputSchema = {
+                    type = "object",
+                    properties = { flag = { type = "boolean", ["x-mcp-header"] = { "Flag" } } },
                   },
                 },
               },
@@ -201,11 +209,12 @@ describe("client protocol behavior over HTTP", function()
       request(
         c,
         "tools/call",
-        { name = "execute_sql", arguments = { region = "us-west1", limit = 5, query = "SELECT 1" } }
+        { name = "execute_sql", arguments = { region = "us-west1", limit = 5, flag = false, query = "SELECT 1" } }
       )
       local call = server:last("tools/call")
       assert.are.equal("us-west1", header(call.head, "Mcp%-Param%-Region"))
       assert.are.equal("5", header(call.head, "Mcp%-Param%-Limit"))
+      assert.are.equal("false", header(call.head, "Mcp%-Param%-Feature_Flag"))
     end)
 
     it("opens subscriptions/listen for changeable lists and surfaces its notifications as MCPNotify", function()

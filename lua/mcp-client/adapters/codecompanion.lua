@@ -28,16 +28,9 @@
 ---
 --- ## Resource/variable bridging
 ---
---- Resources are bridged through `config.interactions.shared.editor_context`
---- as `#{mcp_<client name>}`. That callback must return synchronously --
---- CodeCompanion's `editor_context` API has no deferred/async completion
---- path -- so it always returns whatever is currently cached for that
---- client. For a native client (whose `request()` callback fires
---- synchronously) this is always current; for a remote client (always
---- asynchronous) it may be stale or empty until a background
---- `resources/list`/`resources/read` round trip lands. That's an inherent
---- limitation of CodeCompanion's `editor_context` contract, not something
---- this adapter can route around.
+--- Native resources can be read via synchronous editor context. The
+--- /mcp_resources picker reads the selected resource asynchronously and adds
+--- it to the chat draft once it arrives.
 ---
 --- ## Prompt/slash-command bridging
 ---
@@ -258,45 +251,100 @@ local function build_client_registration(mcp_client)
   return tool_configs, group
 end
 
---- Build the `editor_context`-shaped config entry (`description` +
---- synchronous `callback(self)`) that bridges one client's MCP resources
---- into CodeCompanion chat as `#{mcp_<client name>}`.
+local function read_resource(mcp_client, resource, callback)
+  mcp_client:request({
+    jsonrpc = "2.0",
+    id = rpc.next_id(),
+    method = "resources/read",
+    params = { uri = resource.uri },
+  }, function(err, result)
+    if err then
+      return callback(err)
+    end
+    local payload = rpc.unwrap_result(result)
+    if type(payload) ~= "table" or type(payload.contents) ~= "table" then
+      return callback(nil, render_result(payload))
+    end
+    local text = {}
+    for _, item in ipairs(payload.contents) do
+      if type(item) == "table" and type(item.text) == "string" then
+        table.insert(text, item.text)
+      end
+    end
+    if #text == 0 then
+      return callback("resource has no textual content")
+    end
+    callback(nil, table.concat(text, "\n\n"))
+  end)
+end
+
+local RESOURCE_COMMAND = "mcp_resources"
+
+local resource_command = {
+  description = "Add an MCP resource to the chat",
+  callback = function(chat)
+    local choices = {}
+    for _, mcp_client in ipairs(client.get_clients()) do
+      if not mcp_client:is_stopped() then
+        for _, resource in ipairs(resources_cache[mcp_client.id] or {}) do
+          table.insert(choices, { client = mcp_client, resource = resource })
+        end
+      end
+    end
+    if #choices == 0 then
+      return vim.notify("mcp-client: no resources are available", vim.log.levels.INFO)
+    end
+    vim.ui.select(choices, {
+      prompt = "MCP resource",
+      format_item = function(choice)
+        return string.format("[%s] %s", choice.client.name, choice.resource.name or choice.resource.uri)
+      end,
+    }, function(choice)
+      if not choice then
+        return
+      end
+      read_resource(choice.client, choice.resource, function(err, content)
+        if err then
+          return vim.notify("mcp-client: resource read failed: " .. tostring(err), vim.log.levels.WARN)
+        end
+        if chat.bufnr and not vim.api.nvim_buf_is_valid(chat.bufnr) then
+          return
+        end
+        if chat.current_request then
+          return vim.notify(
+            "mcp-client: wait for the current chat response before adding a resource",
+            vim.log.levels.WARN
+          )
+        end
+        local attachment = string.format("### %s\n%s", choice.resource.uri, content)
+        if chat.prompt and chat.prompt.add then
+          chat.prompt:add({ content = attachment })
+        else
+          chat:add_message({ role = "user", content = attachment })
+        end
+      end)
+    end)
+  end,
+}
+
 local function build_editor_context_entry(mcp_client)
   return {
-    description = string.format("Share resources from MCP client `%s` with the LLM", mcp_client.name),
-    callback = function(_editor_context_self)
+    description = string.format("Share resources from MCP client `%s`", mcp_client.name),
+    callback = function()
       local resources = resources_cache[mcp_client.id] or {}
       if #resources == 0 then
         return string.format("No resources currently available from MCP client `%s`.", mcp_client.name)
       end
-
+      if mcp_client.transport ~= "native" then
+        return "Use /" .. RESOURCE_COMMAND .. " to choose and read remote MCP resources."
+      end
       local rendered = {}
-      for _, resource_info in ipairs(resources) do
-        local content
-        pcall(function()
-          mcp_client:request({
-            jsonrpc = "2.0",
-            id = rpc.next_id(),
-            method = "resources/read",
-            params = { uri = resource_info.uri },
-          }, function(err, result, _response)
-            if not err then
-              -- Unwrap the JSON-RPC envelope for a remote client so
-              -- the resource's own ReadResourceResult is rendered.
-              content = render_result(rpc.unwrap_result(result))
-            end
-          end)
+      for _, resource in ipairs(resources) do
+        read_resource(mcp_client, resource, function(err, content)
+          if not err then
+            table.insert(rendered, string.format("### %s\n%s", resource.uri, content))
+          end
         end)
-        table.insert(
-          rendered,
-          string.format(
-            "### %s\n%s",
-            resource_info.uri,
-            content
-              or "(unavailable: this client answers resources/read asynchronously; "
-                .. "content was not ready synchronously)"
-          )
-        )
       end
       return table.concat(rendered, "\n\n")
     end,
@@ -332,7 +380,7 @@ local function build_prompt_slash_command_entry(mcp_client, prompt_info)
       --- immediately) and an async one (recursion happens whenever
       --- the user submits that argument's prompt).
       callback = function(chat)
-        local arguments = {}
+        local arguments = vim.empty_dict()
         local declared = prompt_info.arguments or {}
 
         local function issue_request()
@@ -453,9 +501,33 @@ refresh = function(cached_only)
     registered_prompt_slash_command_names[id] = nil
   end
 
+  local clients = client.get_clients()
   local live_ids = {}
-  for _, mcp_client in ipairs(client.get_clients()) do
+  for _, mcp_client in ipairs(clients) do
     live_ids[mcp_client.id] = true
+  end
+
+  -- Prune editor_context entries and prompt slash commands for any client
+  -- id that used to be registered but is no longer present in
+  -- get_clients() at all.
+  for id, name in pairs(registered_editor_context_ids) do
+    if not live_ids[id] then
+      config.interactions.shared.editor_context[NAME_PREFIX .. name] = nil
+      registered_editor_context_ids[id] = nil
+      mcp.unregister_tools(id)
+      tools_cache[id] = nil
+      resources_cache[id] = nil
+    end
+  end
+  for id in pairs(registered_prompt_slash_command_names) do
+    if not live_ids[id] then
+      prompts_cache[id] = nil
+      unregister_prompt_slash_commands(id)
+    end
+  end
+
+  local resources_available = false
+  for _, mcp_client in ipairs(clients) do
     config.interactions.shared.editor_context[NAME_PREFIX .. mcp_client.name] = build_editor_context_entry(mcp_client)
     registered_editor_context_ids[mcp_client.id] = mcp_client.name
 
@@ -470,6 +542,9 @@ refresh = function(cached_only)
         refresh_client_tools(mcp_client)
         refresh_client_resources(mcp_client)
         refresh_client_prompts(mcp_client)
+      end
+      if #(resources_cache[mcp_client.id] or {}) > 0 then
+        resources_available = true
       end
       local tool_configs, group = build_client_registration(mcp_client)
       if group then
@@ -492,23 +567,11 @@ refresh = function(cached_only)
     end
   end
 
-  -- Prune editor_context entries and prompt slash commands for any client
-  -- id that used to be registered but is no longer present in
-  -- get_clients() at all.
-  for id, name in pairs(registered_editor_context_ids) do
-    if not live_ids[id] then
-      config.interactions.shared.editor_context[NAME_PREFIX .. name] = nil
-      registered_editor_context_ids[id] = nil
-      mcp.unregister_tools(id)
-      tools_cache[id] = nil
-      resources_cache[id] = nil
-    end
-  end
-  for id in pairs(registered_prompt_slash_command_names) do
-    if not live_ids[id] then
-      prompts_cache[id] = nil
-      unregister_prompt_slash_commands(id)
-    end
+  local registered = config.interactions.chat.slash_commands[RESOURCE_COMMAND]
+  if resources_available and (registered == nil or registered == resource_command) then
+    config.interactions.chat.slash_commands[RESOURCE_COMMAND] = resource_command
+  elseif not resources_available and registered == resource_command then
+    config.interactions.chat.slash_commands[RESOURCE_COMMAND] = nil
   end
 end
 

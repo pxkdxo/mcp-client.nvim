@@ -20,6 +20,24 @@ local legacy_handshake = require("tests.helpers.legacy_handshake")
 local wait_for = require("tests.helpers.wait")
 
 describe("transport.tls fail-closed gate", function()
+  it("resolves legacy message endpoints within the configured HTTP origin", function()
+    local base = "https://example.invalid/mcp/events"
+    assert.are.equal("https://example.invalid/mcp/messages", tls.same_origin_endpoint(base, "messages"))
+    assert.are.equal(
+      "https://example.invalid:443/post",
+      tls.same_origin_endpoint(base, "https://example.invalid:443/post")
+    )
+    assert.is_nil(tls.same_origin_endpoint(base, "https://other.example.invalid/post"))
+    assert.is_nil(tls.same_origin_endpoint(base, "http://example.invalid/post"))
+    assert.is_nil(tls.same_origin_endpoint(base, "https://example.invalid:8443/post"))
+  end)
+
+  it("requires HTTPS for OAuth URLs outside an explicitly allowed loopback flow", function()
+    assert.is_true(tls.oauth_url_allowed("https://example.invalid/token", false))
+    assert.is_true(tls.oauth_url_allowed("http://[::1]:8080/token", true))
+    assert.is_false(tls.oauth_url_allowed("http://[::1]:8080/token", false))
+    assert.is_false(tls.oauth_url_allowed("http://example.invalid/token", true))
+  end)
   local function has_token()
     return { has_token = true }
   end

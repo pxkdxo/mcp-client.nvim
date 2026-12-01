@@ -6,7 +6,8 @@ describe("protocol", function()
     local wire = vim.json.encode(protocol.initialize_request(config, 1))
     assert.is_not_nil(wire:find('"capabilities":{}', 1, true))
     local discover = vim.json.encode(protocol.discover_request(config, 2))
-    assert.is_not_nil(discover:find('"io.modelcontextprotocol/clientCapabilities":{}', 1, true))
+    local capabilities = vim.json.decode(discover).params._meta[protocol.META_CLIENT_CAPABILITIES]
+    assert.are.equal("{}", vim.json.encode(capabilities))
   end)
 
   it("adds request metadata without dropping the caller's params or _meta keys", function()

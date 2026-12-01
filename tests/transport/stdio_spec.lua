@@ -88,6 +88,41 @@ describe("transport.stdio", function()
     assert.are.same({ roots = { { uri = "file:///work", name = "stdio-modern" } } }, echoed.responses.where)
   end)
 
+  it("discards a setup dial that finishes after a newer setup", function()
+    local setup = require("mcp-client").setup
+    setup({ servers = { old = stdio_config("silent", { discover_timeout = 80 }) } })
+    setup({ servers = { new = stdio_config("modern") } })
+    assert.is_true(wait_for(function()
+      return #client.get_clients({ config_key = "new" }) == 1
+    end))
+    vim.wait(220, function()
+      return false
+    end)
+    assert.are.equal(1, #client.get_clients())
+  end)
+
+  it("reconnects a named server by its config key", function()
+    require("mcp-client").setup({ servers = { key = stdio_config("modern", { name = "display label" }) } })
+    assert.is_true(wait_for(function()
+      return #client.get_clients({ config_key = "key" }) == 1
+    end))
+    local old = client.get_clients({ config_key = "key" })[1]
+    vim.cmd("MCPReconnect key")
+    assert.is_true(wait_for(function()
+      local next_client = client.get_clients({ config_key = "key" })[1]
+      return next_client and next_client.id ~= old.id
+    end))
+    assert.is_true(old:is_stopped())
+    assert.are.equal(1, #client.get_clients({ name = "display label" }))
+  end)
+
+  it("times out an unanswered stdio request while leaving the server connected", function()
+    local c, err = connect(stdio_config("modern", { request_timeout = 40 }))
+    assert.is_nil(err)
+    assert.matches("timed out", request(c, "test/hang").err)
+    assert.is_nil(request(c, "tools/list").err)
+  end)
+
   it("falls back to the legacy handshake and answers the server's own requests", function()
     local notified = collect("MCPNotify")
     local c, err = connect(stdio_config("legacy", {

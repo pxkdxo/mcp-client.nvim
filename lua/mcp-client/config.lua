@@ -72,6 +72,23 @@ function M._connect_config(name)
   return record and record.connect_config or nil
 end
 
+--- Issue a guard for the latest dial of a configured server.
+function M._begin_connection(name)
+  local record = assert(state.servers[name], "server is not configured")
+  local attempt = {}
+  record.attempt = attempt
+  return function()
+    return state.servers[name] == record and record.attempt == attempt
+  end
+end
+
+function M._invalidate_connection(name)
+  local record = state.servers[name]
+  if record then
+    record.attempt = nil
+  end
+end
+
 --- Reset the setup record. Called by tests between specs, and internally at the
 --- start of each `setup()`. Does not tear down live clients -- that is
 --- `client._reset_registry()`'s job.
@@ -136,6 +153,9 @@ local function resolve_token_store(name, server_config, store_opts)
   if not server_config.url or tls.is_localhost(server_config.url) then
     return nil
   end
+  if not tls.parse_url(server_config.url) then
+    return nil
+  end
   store_opts = store_opts or {}
   local key = name
   if store_opts.key then
@@ -143,6 +163,7 @@ local function resolve_token_store(name, server_config, store_opts)
   end
   return token_store.new({
     key = key,
+    server_url = server_config.url,
     backend = store_opts.backend,
     data_home = store_opts.data_home,
   })
@@ -179,9 +200,12 @@ local function connect_server(name, server_config, opts)
     connect_config = connect_config,
   }
 
+  local is_current = M._begin_connection(name)
   mcp_client.connect(connect_config, {
+    config_key = name,
+    is_current = is_current,
     on_connect = function(_client_object, err)
-      if err then
+      if err and is_current() then
         local msg = string.format("mcp-client: failed to connect server %q: %s", name, tostring(err))
         -- Append a concrete next step for the two credential-related
         -- failure shapes, rather than leaving the user with a dead end.
@@ -261,8 +285,8 @@ function M.setup(opts)
   -- second setup() call (the README documents this as how you re-apply
   -- config) replaces the prior roster instead of accumulating duplicate
   -- connections/native registrations alongside it.
-  mcp_client._reset_registry()
   M._reset()
+  mcp_client._reset_registry()
 
   -- Native, in-process servers registered first so they are already in
   -- get_clients() when adapters/health run.

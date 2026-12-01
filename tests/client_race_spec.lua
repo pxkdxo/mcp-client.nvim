@@ -467,32 +467,19 @@ describe("client concurrency (reconnect vs reinitialize race)", function()
     local d2_index = #detect_stub.pending
     assert.is_true(d2_index > d1_index, "attempt #2's dial (D2) must be a new, distinct dial from D1")
 
+    -- The abandoned D1 resolves while D2 still owns the pending waiters.
+    local t1_late = transport_double({ label = "t1-late" })
+    detect_stub.resolve(d1_index, { transport = "legacy_sse", client = t1_late, session_id = "sess-t1" })
+    assert.is_true(t1_late.closed)
+    assert.are.equal(0, t1_late.hook_count)
+
     -- Resolve D2 successfully so the client converges back to connected on D2.
     local t2 = transport_double({ label = "t2" })
     detect_stub.resolve(d2_index, { transport = "legacy_sse", client = t2, session_id = "sess-t2" })
-    vim.wait(100, function()
-      return not obj:is_stopped()
-    end)
-    assert.is_false(obj:is_stopped(), "the client should be connected again on the fresh D2 transport")
+    assert.are.equal("connected", obj:state(), "the newer dial must still resolve its own waiters")
     assert.are.equal(1, t2.hook_count, "the fresh D2 transport must be adopted/hooked exactly once")
 
-    -- The originally-wedged D1's detect.connect finally calls back, very
-    -- late, after D1 was abandoned and D2 adopted. Its result must be
-    -- recognized as stale (generation bumped on abandon) and closed, never
-    -- adopted into the client that has moved on to D2.
-    local t1_late = transport_double({ label = "t1-late" })
-    detect_stub.resolve(d1_index, { transport = "legacy_sse", client = t1_late, session_id = "sess-t1" })
-    vim.wait(60, function()
-      return t1_late.closed
-    end)
-    assert.is_true(
-      t1_late.closed,
-      "a wedged dial that resolves after being abandoned and superseded must be closed, not adopted"
-    )
-    assert.are.equal(0, t1_late.hook_count, "the abandoned late result must never be hooked/adopted")
-    -- T2 remains the live transport; the late D1 result did not disturb it.
     assert.is_false(t2.closed, "the live D2 transport must stay open when the abandoned D1 resolves late")
-    assert.is_false(obj:is_stopped(), "the client stays connected on D2 despite the late abandoned D1 result")
   end)
 
   it("times out a reinitialize-only wedged dial with no concurrent reconnect activity", function()

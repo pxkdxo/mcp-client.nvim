@@ -8,7 +8,7 @@
 --- Pure state machine -- no network, no real timer, no autocmds. Time is
 --- injected via `schedule`/`cancel`, the actual connect work via `attempt`,
 --- and side effects on state transitions via `on_connected`/
---- `on_disconnected`. `client.lua` wires those to plenary.curl, vim.uv, and
+--- `on_disconnected`. `client.lua` wires those to curl, vim.uv, and
 --- Neovim autocmds.
 ---
 --- Three states:
