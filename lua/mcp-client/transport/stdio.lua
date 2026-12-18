@@ -15,6 +15,7 @@ local transport_util = require("mcp-client.transport.util")
 local M = {}
 
 local STDERR_LINES = 20
+local STDERR_LINE_BYTES = 2048
 local DEFAULT_TIMEOUT_MS = 10000
 local DEFAULT_DISCOVER_TIMEOUT_MS = 3000
 local SHUTDOWN_GRACE_MS = 2000
@@ -31,6 +32,7 @@ function Stdio.spawn(opts)
     _pending = {},
     _stdout = "",
     _stderr = {},
+    _stderr_fragment = "",
     _request_timeout = opts.request_timeout or transport_util.DEFAULT_REQUEST_TIMEOUT_MS,
     _closed = false,
     _exited = false,
@@ -48,11 +50,9 @@ function Stdio.spawn(opts)
       end)
     end,
     stderr = function(_, data)
-      if data then
-        vim.schedule(function()
-          self:_on_stderr(data)
-        end)
-      end
+      vim.schedule(function()
+        self:_on_stderr(data)
+      end)
     end,
   }, function(result)
     vim.schedule(function()
@@ -82,14 +82,33 @@ end
 
 --- The most recent stderr lines, oldest first.
 function Stdio:stderr_tail()
-  return vim.list_slice(self._stderr, 1)
+  local lines = vim.list_slice(self._stderr, 1)
+  if self._stderr_fragment ~= "" then
+    lines[#lines + 1] = self._stderr_fragment
+  end
+  return lines
+end
+
+function Stdio:set_on_stderr(fn)
+  self._stderr_listener = fn
+  for _, line in ipairs(self._stderr) do
+    fn(line)
+  end
 end
 
 function Stdio:_on_stderr(data)
-  for _, line in ipairs(vim.split(data, "\n", { trimempty = true })) do
-    table.insert(self._stderr, line)
-    if #self._stderr > STDERR_LINES then
-      table.remove(self._stderr, 1)
+  local lines = vim.split(self._stderr_fragment .. (data or "\n"), "\n", { plain = true })
+  self._stderr_fragment = table.remove(lines):sub(1, STDERR_LINE_BYTES)
+  for _, line in ipairs(lines) do
+    if line ~= "" then
+      line = line:sub(1, STDERR_LINE_BYTES)
+      table.insert(self._stderr, line)
+      if #self._stderr > STDERR_LINES then
+        table.remove(self._stderr, 1)
+      end
+      if self._stderr_listener then
+        self._stderr_listener(line)
+      end
     end
   end
 end
@@ -133,8 +152,9 @@ function Stdio:exit_reason()
   if self._exit_code ~= nil then
     reason = reason .. string.format(" with code %d", self._exit_code)
   end
-  if #self._stderr > 0 then
-    reason = reason .. "; stderr:\n  " .. table.concat(self._stderr, "\n  ")
+  local stderr = self:stderr_tail()
+  if #stderr > 0 then
+    reason = reason .. "; stderr:\n  " .. table.concat(stderr, "\n  ")
   end
   return reason
 end

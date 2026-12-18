@@ -36,6 +36,7 @@ end
 
 local M = {}
 local policy = require("mcp-client.policy")
+local activity = require("mcp-client.activity")
 
 --- Names with an authenticate() call currently in flight (dcr.run_flow
 --- dispatched, no terminal callback fired yet). Guards against two
@@ -78,6 +79,9 @@ local function reconnect_server(name, on_done)
         reconnecting[name] = nil
       end
       if is_current() then
+        if err then
+          activity.log(tool_policy, "error", err)
+        end
         on_done(err)
       end
     end,
@@ -158,6 +162,7 @@ function M.authenticate(name)
       end
       if err then
         in_flight[name] = nil
+        activity.log(config()._tool_policy(name), "error", "authentication failed: " .. err)
         vim.notify(string.format("mcp-client: authentication for %q failed: %s", name, err), vim.log.levels.WARN)
         return
       end
@@ -165,6 +170,7 @@ function M.authenticate(name)
       local saved, save_err = record.token_store:save(token)
       if saved == false then
         in_flight[name] = nil
+        activity.log(config()._tool_policy(name), "error", "could not save credentials")
         return vim.notify(
           string.format("mcp-client: could not save credentials for %q: %s", name, save_err),
           vim.log.levels.WARN
@@ -172,6 +178,7 @@ function M.authenticate(name)
       end
 
       config()._invalidate_connection(name)
+      activity.log(config()._tool_policy(name), "info", "authentication completed")
       reconnect_server(name, function(connect_err)
         in_flight[name] = nil
         if connect_err then

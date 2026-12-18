@@ -24,6 +24,18 @@ M.META_CLIENT_INFO = "io.modelcontextprotocol/clientInfo"
 M.META_CLIENT_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities"
 M.META_SERVER_INFO = "io.modelcontextprotocol/serverInfo"
 M.META_SUBSCRIPTION_ID = "io.modelcontextprotocol/subscriptionId"
+M.META_LOG_LEVEL = "io.modelcontextprotocol/logLevel"
+
+M.LOG_LEVELS = {
+  debug = true,
+  info = true,
+  notice = true,
+  warning = true,
+  error = true,
+  critical = true,
+  alert = true,
+  emergency = true,
+}
 
 M.ERROR = {
   METHOD_NOT_FOUND = -32601,

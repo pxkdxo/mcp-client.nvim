@@ -28,9 +28,8 @@
 ---
 --- ## Resource/variable bridging
 ---
---- Native resources can be read via synchronous editor context. The
---- /mcp_resources picker reads the selected resource asynchronously and adds
---- it to the chat draft once it arrives.
+--- Synchronous native resources can be read via editor context. The
+--- /mcp_resources picker adds static or templated resources to the draft.
 ---
 --- ## Prompt/slash-command bridging
 ---
@@ -57,6 +56,7 @@ local client = require("mcp-client.client")
 local rpc = require("mcp-client.rpc")
 local common = require("mcp-client.adapters.common")
 local policy = require("mcp-client.policy")
+local resources = require("mcp-client.resources")
 local tool_calls = require("mcp-client.tools")
 
 local M = {}
@@ -79,11 +79,12 @@ local NAME_PREFIX = "mcp_"
 --- disconnected client's stale cache entry is never served past that check.
 local tools_cache = {}
 local resources_cache = {}
+local templates_cache = {}
 local prompts_cache = {}
 local refresh
 local publish_scheduled = false
 -- Discovery completes asynchronously; publish cached results without starting
--- another discovery cycle. Coalesce the three list responses into one turn.
+-- another discovery cycle.
 local function publish_discovered()
   if publish_scheduled then
     return
@@ -194,10 +195,12 @@ local function build_tool_spec(mcp_client, tool_info)
               data = err or (#result.images == 0 and result.text or result),
             })
           end
-        end, function()
-          return (orchestrator and orchestrator.cancelled)
-            or (chat and chat.bufnr and not vim.api.nvim_buf_is_valid(chat.bufnr))
-        end)
+        end, {
+          is_cancelled = function()
+            return (orchestrator and orchestrator.cancelled)
+              or (chat and chat.bufnr and not vim.api.nvim_buf_is_valid(chat.bufnr))
+          end,
+        })
       end,
     },
     output = {
@@ -249,36 +252,6 @@ local function build_client_registration(mcp_client)
   return tool_configs, group
 end
 
-local function read_resource(mcp_client, resource, callback)
-  if not policy.available(mcp_client) then
-    return callback("MCP server is disabled or unavailable")
-  end
-  mcp_client:request({
-    jsonrpc = "2.0",
-    id = rpc.next_id(),
-    method = "resources/read",
-    params = { uri = resource.uri },
-  }, function(err, result)
-    if err then
-      return callback(err)
-    end
-    local payload = rpc.unwrap_result(result)
-    if type(payload) ~= "table" or type(payload.contents) ~= "table" then
-      return callback(nil, tool_calls.result(payload).text)
-    end
-    local text = {}
-    for _, item in ipairs(payload.contents) do
-      if type(item) == "table" and type(item.text) == "string" then
-        table.insert(text, item.text)
-      end
-    end
-    if #text == 0 then
-      return callback("resource has no textual content")
-    end
-    callback(nil, table.concat(text, "\n\n"))
-  end)
-end
-
 local RESOURCE_COMMAND = "mcp_resources"
 
 local resource_command = {
@@ -287,43 +260,25 @@ local resource_command = {
     local choices = {}
     for _, mcp_client in ipairs(client.get_clients()) do
       if policy.available(mcp_client) then
-        for _, resource in ipairs(resources_cache[mcp_client.id] or {}) do
-          table.insert(choices, { client = mcp_client, resource = resource })
-        end
+        resources.append_choices(choices, mcp_client, resources_cache[mcp_client.id], "uri")
+        resources.append_choices(choices, mcp_client, templates_cache[mcp_client.id], "uriTemplate")
       end
     end
-    if #choices == 0 then
-      return vim.notify("mcp-client: no resources are available", vim.log.levels.INFO)
-    end
-    vim.ui.select(choices, {
-      prompt = "MCP resource",
-      format_item = function(choice)
-        return string.format("[%s] %s", choice.client.name, choice.resource.name or choice.resource.uri)
-      end,
-    }, function(choice)
-      if not choice then
+    resources.pick(choices, function(attachment)
+      if chat.bufnr and not vim.api.nvim_buf_is_valid(chat.bufnr) then
         return
       end
-      read_resource(choice.client, choice.resource, function(err, content)
-        if err then
-          return vim.notify("mcp-client: resource read failed: " .. tostring(err), vim.log.levels.WARN)
-        end
-        if chat.bufnr and not vim.api.nvim_buf_is_valid(chat.bufnr) then
-          return
-        end
-        if chat.current_request then
-          return vim.notify(
-            "mcp-client: wait for the current chat response before adding a resource",
-            vim.log.levels.WARN
-          )
-        end
-        local attachment = string.format("### %s\n%s", choice.resource.uri, content)
-        if chat.prompt and chat.prompt.add then
-          chat.prompt:add({ content = attachment })
-        else
-          chat:add_message({ role = "user", content = attachment })
-        end
-      end)
+      if chat.current_request then
+        return vim.notify(
+          "mcp-client: wait for the current chat response before adding a resource",
+          vim.log.levels.WARN
+        )
+      end
+      if chat.prompt and chat.prompt.add then
+        chat.prompt:add({ content = attachment })
+      else
+        chat:add_message({ role = "user", content = attachment })
+      end
     end)
   end,
 }
@@ -335,20 +290,28 @@ local function build_editor_context_entry(mcp_client)
       if not policy.available(mcp_client) then
         return "MCP server is disabled or unavailable."
       end
-      local resources = resources_cache[mcp_client.id] or {}
-      if #resources == 0 then
+      local listing = resources_cache[mcp_client.id] or {}
+      if #listing == 0 and #(templates_cache[mcp_client.id] or {}) == 0 then
         return string.format("No resources currently available from MCP client `%s`.", mcp_client.name)
       end
       if mcp_client.transport ~= "native" then
         return "Use /" .. RESOURCE_COMMAND .. " to choose and read remote MCP resources."
       end
       local rendered = {}
-      for _, resource in ipairs(resources) do
-        read_resource(mcp_client, resource, function(err, content)
-          if not err then
-            table.insert(rendered, string.format("### %s\n%s", resource.uri, content))
-          end
-        end)
+      local use_picker = #(templates_cache[mcp_client.id] or {}) > 0
+      for _, resource in ipairs(listing) do
+        if not mcp_client.resource_is_sync or mcp_client:resource_is_sync(resource.uri) then
+          resources.read(mcp_client, resource.uri, function(err, content)
+            if not err then
+              table.insert(rendered, string.format("### %s\n%s", resource.uri, content))
+            end
+          end)
+        else
+          use_picker = true
+        end
+      end
+      if use_picker then
+        table.insert(rendered, "Use /" .. RESOURCE_COMMAND .. " to choose asynchronous or templated resources.")
       end
       return table.concat(rendered, "\n\n")
     end,
@@ -524,6 +487,7 @@ refresh = function(cached_only)
       mcp.unregister_tools(id)
       tools_cache[id] = nil
       resources_cache[id] = nil
+      templates_cache[id] = nil
     end
   end
   for id in pairs(registered_prompt_slash_command_names) do
@@ -542,15 +506,17 @@ refresh = function(cached_only)
       mcp.unregister_tools(mcp_client.id)
       tools_cache[mcp_client.id] = nil
       resources_cache[mcp_client.id] = nil
+      templates_cache[mcp_client.id] = nil
       prompts_cache[mcp_client.id] = nil
       unregister_prompt_slash_commands(mcp_client.id)
     else
       if not cached_only then
         refresh_client_tools(mcp_client)
         refresh_client_resources(mcp_client)
+        refresh_listing(templates_cache, mcp_client, "resources/templates/list", "resourceTemplates")
         refresh_client_prompts(mcp_client)
       end
-      if #(resources_cache[mcp_client.id] or {}) > 0 then
+      if #(resources_cache[mcp_client.id] or {}) > 0 or #(templates_cache[mcp_client.id] or {}) > 0 then
         resources_available = true
       end
       local tool_configs, group = build_client_registration(mcp_client)

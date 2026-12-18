@@ -1,5 +1,6 @@
 local policy = require("mcp-client.policy")
 local rpc = require("mcp-client.rpc")
+local activity = require("mcp-client.activity")
 
 local M = {}
 local pending = {}
@@ -17,25 +18,35 @@ local function next_prompt()
   end)
 end
 
-function M.call(client, name, arguments, source, callback, is_cancelled)
+function M.call(client, name, arguments, source, callback, opts)
+  opts = opts or {}
   arguments = vim.deepcopy(arguments or vim.empty_dict())
   if next(arguments) == nil then
     arguments = vim.empty_dict()
   end
-  local settled = false
+  local settled, running = false, nil
   local function finish(err, output)
     if not settled then
       settled = true
+      if running then
+        activity.finish(running)
+        if err or output.is_error then
+          activity.log(client.tool_policy, "error", name .. ": " .. (err or output.text))
+        else
+          activity.log(client.tool_policy, "info", name .. ": completed")
+        end
+      end
       callback(err, output)
     end
   end
   local function decision()
-    if is_cancelled and is_cancelled() then
+    if opts.is_cancelled and opts.is_cancelled() then
       return "deny", "MCP tool call cancelled"
     end
     return policy.approval(client, name, arguments, source)
   end
   local function dispatch()
+    running = activity.start(client.tool_policy, name)
     local ok, err = pcall(client.request, client, {
       jsonrpc = "2.0",
       id = rpc.next_id(),
@@ -50,7 +61,14 @@ function M.call(client, name, arguments, source, callback, is_cancelled)
         return finish("Invalid MCP tool result: " .. tostring(output))
       end
       finish(nil, output)
-    end)
+    end, {
+      on_progress = function(update)
+        activity.update(running, update)
+        if opts.on_progress then
+          opts.on_progress(update)
+        end
+      end,
+    })
     if not ok then
       finish(tostring(err))
     end

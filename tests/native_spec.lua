@@ -140,4 +140,36 @@ describe("native (in-process server registration)", function()
     assert.is_nil(got.err)
     assert.are.equal(0, #got.result.tools)
   end)
+
+  it("uses a native async deadline and ignores completion after cancellation or timeout", function()
+    local callbacks, completions = {}, {}
+    local server = native.register({
+      name = "async",
+      request_timeout = 30,
+      tools = {
+        wait = {
+          async = true,
+          handler = function(args, done)
+            completions[args.slot] = done
+          end,
+        },
+      },
+    })
+    for id = 1, 2 do
+      server:request(
+        { id = id, method = "tools/call", params = { name = "wait", arguments = { slot = id } } },
+        function(err)
+          callbacks[#callbacks + 1] = err or "success"
+        end
+      )
+    end
+    assert.are.equal(0, #callbacks)
+    server:notify({ method = "notifications/cancelled", params = { requestId = 1 } })
+    completions[1](nil, "too late")
+    assert.is_true(vim.wait(500, function()
+      return #callbacks >= 2
+    end))
+    completions[2](nil, "too late")
+    assert.are.same({ "native request cancelled", "native request timed out" }, callbacks)
+  end)
 end)

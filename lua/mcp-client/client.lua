@@ -20,6 +20,7 @@ local tls = require("mcp-client.transport.tls")
 local transport_util = require("mcp-client.transport.util")
 local token_store = require("mcp-client.auth.token_store")
 local policy = require("mcp-client.policy")
+local activity = require("mcp-client.activity")
 local refresh = require("mcp-client.auth.refresh")
 local handlers = require("mcp-client.handlers")
 local protocol = require("mcp-client.protocol")
@@ -136,11 +137,27 @@ local function hook_messages(entry, transport_client)
     return
   end
   transport_client:set_on_message(function(message)
+    if entry._closed or entry.transport_client ~= transport_client then
+      return
+    end
     if message.id ~= nil then
       return answer_server_request(entry, transport_client, message)
     end
     if message.method == "notifications/subscriptions/acknowledged" then
       return
+    end
+    local params = message.params
+    if type(params) == "table" then
+      if message.method == "notifications/progress" then
+        local listener = entry._progress[params.progressToken]
+        if listener then
+          listener(params)
+        end
+      elseif message.method == "notifications/message" then
+        local text = type(params.data) == "string" and params.data or vim.inspect(params.data)
+        local logger = type(params.logger) == "string" and (params.logger .. ": ") or ""
+        activity.log(entry.tool_policy, params.level or "info", logger .. text)
+      end
     end
     fire_event("MCPNotify", {
       client_id = entry.id,
@@ -216,8 +233,24 @@ local function adopt_transport(entry, result)
   end
   hook_stream_job(entry, result.client)
   hook_messages(entry, result.client)
+  if result.client.set_on_stderr then
+    result.client:set_on_stderr(function(line)
+      activity.log(entry.tool_policy, "stderr", line)
+    end)
+  end
   if entry.era == "modern" then
     start_subscription(entry)
+  elseif entry.config.log_level and (entry.description.capabilities or {}).logging then
+    result.client:request({
+      jsonrpc = "2.0",
+      id = rpc.next_id(),
+      method = "logging/setLevel",
+      params = { level = entry.config.log_level },
+    }, function(err)
+      if err and not entry._closed and entry.transport_client == result.client then
+        activity.log(entry.tool_policy, "warning", "could not set server log level: " .. err)
+      end
+    end)
   end
 end
 
@@ -330,6 +363,7 @@ local function abandon_wedged_dial(entry, gen)
 end
 
 local function attempt_reconnect(entry)
+  activity.log(entry.tool_policy, "info", "reconnecting")
   local settled = false
   local function settle(fn)
     if settled then
@@ -370,6 +404,7 @@ local function attempt_reconnect(entry)
     end
     settle(function()
       if err then
+        activity.log(entry.tool_policy, "error", err)
         entry.reconnect:on_drop()
         return
       end
@@ -715,6 +750,9 @@ end
 local function send_modern(entry, message, callback, round, header_retry)
   local transport = entry.transport_client
   local decorated = protocol.with_meta(message, entry.config, entry.protocol_version)
+  if entry.config.log_level and (entry.description.capabilities or {}).logging then
+    decorated.params._meta[protocol.META_LOG_LEVEL] = entry.config.log_level
+  end
   transport:request(decorated, function(err, envelope, response)
     local rpc_error = type(envelope) == "table" and envelope.error or nil
     if
@@ -926,11 +964,19 @@ local function make_client_object(entry)
   --- (rather than hung) if the client transitions to disconnected before a
   --- reply arrives. Routes through the session layer for transparent 404
   --- reinitialize.
-  function obj:request(rpc_message, callback)
+  function obj:request(rpc_message, callback, opts)
     if entry.reconnect:state() == "disconnected" then
       return callback("client is disconnected", nil, nil)
     end
     local key = rpc_message.id
+    local token
+    if opts and opts.on_progress then
+      token = "mcp-client-" .. rpc.next_id()
+      local params = vim.tbl_extend("force", {}, rpc_message.params or {})
+      params._meta = vim.tbl_extend("force", params._meta or {}, { progressToken = token })
+      rpc_message = vim.tbl_extend("force", rpc_message, { params = params })
+      entry._progress[token] = rpc.progress_listener(opts.on_progress)
+    end
     -- The caller's callback must fire at most once. fail_in_flight can settle
     -- this request with a disconnect error while a concurrently-pending
     -- reinitialize retry for the same request later resolves too; guarding on
@@ -943,6 +989,9 @@ local function make_client_object(entry)
       resolved = true
       if key ~= nil then
         entry._in_flight[key] = nil
+      end
+      if token then
+        entry._progress[token] = nil
       end
       callback(err, result, response)
     end
@@ -1076,6 +1125,7 @@ local function do_connect(config, opts, store)
       _refreshing = false,
       _refresh_waiters = {},
       _in_flight = {},
+      _progress = {},
       _closed = false,
     }
 
@@ -1103,10 +1153,12 @@ local function do_connect(config, opts, store)
         attempt_reconnect(entry)
       end,
       on_connected = function()
+        activity.log(entry.tool_policy, "info", "reconnected over " .. entry.transport)
         fire_event("MCPAttach", { client_id = id, server = entry.name })
       end,
       on_disconnected = function()
         local reason = entry._closed and "client disconnected" or "client disconnected: reconnect attempts exhausted"
+        activity.log(entry.tool_policy, entry._closed and "info" or "error", reason)
         fail_in_flight(entry, reason)
         fire_event("MCPDetach", { client_id = id, server = entry.name })
       end,
@@ -1125,6 +1177,7 @@ local function do_connect(config, opts, store)
     adopt_transport(entry, result)
     registry[id] = entry
 
+    activity.log(entry.tool_policy, "info", "connected over " .. entry.transport)
     -- Initial connect is a transition into `connected`; fire MCPAttach.
     fire_event("MCPAttach", { client_id = id, server = entry.name })
 
@@ -1145,6 +1198,7 @@ end
 --- @param opts table  on_connect(client|nil, err|nil)
 function M.connect(config, opts)
   assert(type(config) == "table", "config table is required")
+  assert(config.log_level == nil or protocol.LOG_LEVELS[config.log_level], "config.log_level must be an MCP log level")
   assert(
     config.name == nil or (type(config.name) == "string" and config.name ~= ""),
     "server name must be a non-empty string"

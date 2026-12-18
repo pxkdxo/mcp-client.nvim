@@ -12,6 +12,23 @@ function M.next_id()
   return next_request_id
 end
 
+function M.progress_listener(callback)
+  local last = -math.huge
+  return function(params)
+    local progress = params.progress
+    if type(progress) ~= "number" or progress <= last or progress ~= progress or progress == math.huge then
+      return
+    end
+    last = progress
+    local total = params.total
+    pcall(callback, {
+      progress = progress,
+      total = type(total) == "number" and total > 0 and total < math.huge and total or nil,
+      message = type(params.message) == "string" and params.message or nil,
+    })
+  end
+end
+
 --- Normalize a `request()` result to the bare MCP payload. A native client
 --- returns the handler's value directly (e.g. `{ tools = {...} }`); a remote
 --- client returns the JSON-RPC envelope (`{ jsonrpc, id, result = {...} }`).

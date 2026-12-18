@@ -4,6 +4,7 @@ local config = require("mcp-client.config")
 local policy = require("mcp-client.policy")
 local rpc = require("mcp-client.rpc")
 local tools = require("mcp-client.tools")
+local activity = require("mcp-client.activity")
 
 local M = {}
 local buffer
@@ -55,12 +56,12 @@ function M.open()
   vim.api.nvim_buf_set_name(buf, "[MCP]")
   vim.cmd.sbuffer(buf)
 
-  local rows, current, output = {}, {}, nil
+  local rows, current, output, log_server, log_line = {}, {}, nil, nil, nil
   local function render()
     if not vim.api.nvim_buf_is_valid(buf) then
       return
     end
-    local lines = { "MCP  |  <Enter> test  t toggle  a approval  r refresh  q close", "" }
+    local lines = { "MCP  |  <Enter> test  t toggle  a approval  l logs  r refresh  q close", "" }
     local win = vim.fn.bufwinid(buf)
     local selected = win ~= -1 and rows[vim.api.nvim_win_get_cursor(win)[1]]
     local selected_line = 1
@@ -77,6 +78,7 @@ function M.open()
       if server.list_error then
         lines[#lines + 1] = "  Could not list tools: " .. line(server.list_error)
       end
+      vim.list_extend(lines, activity.running(server.policy))
       for _, tool in ipairs(server.tools or {}) do
         local visible = policy.visible(server.policy, tool.name)
         local approval = policy.saved_approval(server.policy, tool.name)
@@ -100,6 +102,12 @@ function M.open()
     if output then
       vim.list_extend(lines, { "", output.title })
       vim.list_extend(lines, vim.split(output.text, "\n", { plain = true }))
+    end
+    if log_server then
+      local recent = activity.logs(log_server.policy)
+      log_line = #lines + 2
+      vim.list_extend(lines, { "", "Logs: " .. line(log_server.name) })
+      vim.list_extend(lines, #recent > 0 and recent or { "No recent entries." })
     end
     vim.bo[buf].modifiable = true
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
@@ -169,6 +177,19 @@ function M.open()
     vim.api.nvim_buf_delete(buf, {})
   end)
   map("r", refresh)
+  map("l", function()
+    if log_server then
+      log_server = nil
+      render()
+      return
+    end
+    local row = rows[vim.api.nvim_win_get_cursor(0)[1]]
+    if row then
+      log_server = row.server
+      render()
+      vim.api.nvim_win_set_cursor(0, { log_line, 0 })
+    end
+  end)
   map(
     "t",
     selection(function(server, tool)
@@ -228,14 +249,21 @@ function M.open()
             text = err or result.text,
           }
           render()
-        end, function()
-          return not vim.api.nvim_buf_is_valid(buf)
-        end)
+        end, {
+          is_cancelled = function()
+            return not vim.api.nvim_buf_is_valid(buf)
+          end,
+        })
       end)
     end)
   )
 
   local group = vim.api.nvim_create_augroup("MCPClientView", { clear = true })
+  vim.api.nvim_create_autocmd("User", {
+    group = group,
+    pattern = "MCPActivity",
+    callback = render,
+  })
   vim.api.nvim_create_autocmd("User", {
     group = group,
     pattern = { "MCPAttach", "MCPDetach", "MCPPolicyChanged", "MCPNotify" },

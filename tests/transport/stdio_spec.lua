@@ -88,6 +88,28 @@ describe("transport.stdio", function()
     assert.are.same({ roots = { { uri = "file:///work", name = "stdio-modern" } } }, echoed.responses.where)
   end)
 
+  it("routes only increasing progress for an active request and buffers stderr diagnostics", function()
+    local c, err = connect(stdio_config("modern", { log_level = "warning" }))
+    assert.is_nil(err)
+    local updates, complete = {}, false
+    local message = { jsonrpc = "2.0", id = rpc.next_id(), method = "test/progress" }
+    c:request(message, function(failure)
+      assert.is_nil(failure)
+      complete = true
+    end, {
+      on_progress = function(progress)
+        updates[#updates + 1] = progress.progress
+      end,
+    })
+    local activity = require("mcp-client.activity")
+    assert.is_true(wait_for(function()
+      local logs = table.concat(activity.logs(c.tool_policy), "\n")
+      return complete and logs:find("fixture diagnostic", 1, true) and logs:find("fixture server log", 1, true)
+    end))
+    assert.are.same({ 1, 2 }, updates)
+    assert.is_nil(message.params)
+  end)
+
   it("discards a setup dial that finishes after a newer setup", function()
     local setup = require("mcp-client").setup
     setup({ servers = { old = stdio_config("silent", { discover_timeout = 80 }) } })

@@ -181,6 +181,17 @@ listings. >lua
 Native functions run in your Neovim process with full privilege. A model can
 invoke a native tool, but the tool's code is yours.
 
+Use `{ async = true, handler = function(params, done, ctx) ... end }` in the
+`tools`, `resources`, or `prompts` table for deferred work. Finish with
+`done(nil, result)` or `done(err)`. Native requests respect `request_timeout`.
+Use `ctx.progress(value, total, message)` for progress and `ctx.log(level,
+message)` for diagnostics.
+
+The `resource_templates` table maps URI templates to entries with `name`,
+optional metadata, and `handler`. Templates can use `{variable}` and
+`{/variable}`. A resource read passes its `uri` and decoded `variables` to
+the handler. Set `async = true` on the entry for a deferred handler.
+
 ==============================================================================
 7. Authentication                                            *mcp-client-auth*
 
@@ -215,11 +226,23 @@ CodeCompanion: >lua
 Refresh the adapters from the autocmd in |mcp-client-events| to keep their
 tool and prompt lists current.
 
-In CodeCompanion chat, use `/mcp_resources` to choose an MCP resource and add
-its text to the draft when the read completes.
+Use `/mcp_resources` in CodeCompanion or `/mcp:resources` in Avante to attach
+resource text. The picker collects variables before reading a template.
 
 ==============================================================================
 9. Commands                                              *mcp-client-commands*
+
+                                                                       *:MCP*
+:MCP
+    Inspect servers and tools, change approvals, and test tool calls. The
+    view shows active call progress. Press `l` over a server or tool to
+    show recent logs for that server, including stdio stderr.
+
+                                                                 *:MCPImport*
+:MCPImport {file}
+    Review JSON with a top-level `mcpServers` or `servers` object. Press
+    <Enter> to import for the session. Values support `${NAME}` and
+    `${env:NAME}` plus path variables such as `${cwd}` and `${workspaceFolder}`.
 
                                                                   *:MCPStatus*
 :MCPStatus

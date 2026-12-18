@@ -59,12 +59,32 @@ local function modern(message)
       result = {
         resultType = "complete",
         supportedVersions = { "2026-07-28" },
-        capabilities = { tools = {} },
+        capabilities = { tools = {}, logging = {} },
         _meta = { ["io.modelcontextprotocol/serverInfo"] = { name = "fake-stdio-modern", version = "1.0.0" } },
       },
     })
   end
   if message.method == "test/hang" then
+    return
+  end
+  if message.method == "test/progress" then
+    if meta["io.modelcontextprotocol/logLevel"] == "warning" then
+      send({ method = "notifications/message", params = { level = "warning", data = "fixture server log" } })
+    end
+    local function progress(token, step)
+      send({
+        method = "notifications/progress",
+        params = { progressToken = token, progress = step, total = 4, message = "fixture work" },
+      })
+    end
+    progress("unknown-token", 3)
+    progress(meta.progressToken, 1)
+    progress(meta.progressToken, 1)
+    progress(meta.progressToken, 2)
+    send({ id = message.id, result = { resultType = "complete" } })
+    progress(meta.progressToken, 4)
+    io.stderr:write("fixture diagnostic\n")
+    io.stderr:flush()
     return
   end
   if message.method == "tools/call" then

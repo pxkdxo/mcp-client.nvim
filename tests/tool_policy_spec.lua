@@ -69,15 +69,23 @@ describe("MCP tool permissions", function()
 
   it("uses glob filters and the same approval path for a :MCP test call and chat calls", function()
     local calls = 0
+    local complete
     require("mcp-client").setup({
       native_servers = {
         ui_server = {
           tool_policy = { allow = { "read_*" }, deny = { "read_?" } },
           tools = {
-            read_file = function(args)
-              calls = calls + 1
-              return "read: " .. args.path
-            end,
+            read_file = {
+              async = true,
+              handler = function(args, done, ctx)
+                calls = calls + 1
+                ctx.progress(1, 2, "reading document")
+                ctx.log("info", "opening document")
+                complete = function()
+                  done(nil, "read: " .. args.path)
+                end
+              end,
+            },
             read_x = error,
             write_file = error,
           },
@@ -97,19 +105,31 @@ describe("MCP tool permissions", function()
     end
     vim.cmd.MCP()
     local buf = vim.api.nvim_get_current_buf()
-    local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-    local row
-    for index, text in ipairs(lines) do
-      if text:match("read_file") then
-        row = index
-      end
+    local function content()
+      return table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
     end
-    assert.is_number(row)
-    vim.api.nvim_win_set_cursor(0, { row, 0 })
+    local function select_tool()
+      for index, text in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+        if text:match("read_file.+approval:") then
+          vim.api.nvim_win_set_cursor(0, { index, 0 })
+          return
+        end
+      end
+      error("read_file is not listed")
+    end
+    select_tool()
     vim.fn.maparg("<CR>", "n", false, true).callback()
     assert.are.equal(1, calls)
-    assert.matches("read: document.txt", table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n"), 1, true)
+    assert.is_true(vim.wait(500, function()
+      return content():find("1/2  reading document", 1, true) ~= nil
+    end))
+    vim.fn.maparg("l", "n", false, true).callback()
+    assert.matches("opening document", content(), 1, true)
+    complete()
+    assert.matches("read: document.txt", content(), 1, true)
+    assert.is_nil(content():find("1/2  reading document", 1, true))
 
+    select_tool()
     vim.fn.maparg("t", "n", false, true).callback()
     assert.are.equal(0, #avante.custom_tools())
     vim.api.nvim_buf_delete(buf, { force = true })

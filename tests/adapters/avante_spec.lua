@@ -542,6 +542,44 @@ describe("adapters.avante (prompt/slash-command translation)", function()
     client._reset_registry()
   end)
 
+  it("expands a native resource template and attaches the deferred read to chat", function()
+    native.register({
+      name = "notes",
+      resource_templates = {
+        ["notes://item{/id}"] = {
+          async = true,
+          handler = function(params, done)
+            vim.schedule(function()
+              done(nil, { contents = { { uri = params.uri, text = params.variables.id } } })
+            end)
+          end,
+        },
+      },
+    })
+    local command = avante.custom_slash_commands()[1]
+    assert.are.equal("mcp:resources", command.name)
+    local original_select, original_input = vim.ui.select, vim.ui.input
+    vim.ui.select = function(choices, _, callback)
+      callback(choices[1])
+    end
+    vim.ui.input = function(_, callback)
+      callback("this/that")
+    end
+    local received
+    local ok, err = pcall(command.callback, {
+      add_chat_history = function(_, messages)
+        received = messages[1].content
+      end,
+    })
+    vim.ui.select, vim.ui.input = original_select, original_input
+    assert.is_true(ok, err)
+    assert.is_nil(received)
+    assert.is_true(vim.wait(500, function()
+      return received ~= nil
+    end))
+    assert.are.equal("### notes://item/this%2Fthat\nthis/that", received)
+  end)
+
   it("happy path: an MCP prompt on a native server is an invocable slash command matching prompts/get", function()
     local example = require("tests.fixtures.example_native_server")
     native.register(example)

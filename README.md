@@ -76,8 +76,7 @@ require("mcp-client").setup({
     roots = function(ctx) return { { uri = vim.uri_from_fname(vim.fn.getcwd()) } } end,
   },
 
-  -- Native, in-process servers (a name -> server-config map). Each server is a
-  -- plain table of Lua functions; see "Native servers" below. The map key is
+  -- Native, in-process servers (a name -> server-config map). The map key is
   -- used as the server name unless the config sets its own `name`.
   native_servers = {
     my_server = require("my.native.server"),
@@ -112,6 +111,7 @@ understands:
 | `handlers`         | table    | Optional. Per-server client-feature handlers; see [Client features](#client-features-roots-elicitation-sampling). |
 | `timeout`          | number   | Optional. Milliseconds allowed for each connection step (default 10000). |
 | `request_timeout`  | number   | Optional. Deadline in milliseconds for an RPC on a connected server (default 120000). Long-lived notification streams stay open until disconnect. |
+| `log_level`        | string   | Optional. Request MCP log messages from servers that advertise logging. Use `debug`, `info`, `notice`, `warning`, `error`, `critical`, `alert`, or `emergency`. |
 | `discover_timeout` | number   | Optional. stdio only: milliseconds to wait for a reply to the modern discovery probe before treating the server as legacy (default 3000). |
 | `reconnect`        | table    | Optional. Backoff tuning: `initial_delay`, `max_delay`, `growth_factor`, `max_attempts`. |
 | `auth`             | table    | Optional. `token_store` for your own store, `client_id` for a pre-registered OAuth client or metadata document URL, and `scope` for default OAuth scopes. |
@@ -131,11 +131,17 @@ local mcp = require("mcp-client")
 mcp.setup({ servers = assert(mcp.load_servers("~/.config/mcp/servers.json")) })
 ```
 
-The loader accepts JSON with literal stdio `command`, `args`, `env`, and `cwd`,
-or HTTP `url` and `headers`. It accepts `disabled` and standard transport
-`type` values. Relative working directories are resolved against Neovim's
-working directory when the file is read. JSON comments, placeholders, and
-unsupported per-server settings are reported as errors.
+The loader accepts stdio `command`, `args`, `env`, and `cwd`, or HTTP `url` and
+`headers`, plus `disabled` and standard transport `type` values. Values can
+reference environment variables as `${NAME}` or `${env:NAME}`. Available path
+variables are `${cwd}`, `${workspaceFolder}`, `${workspaceFolderBasename}`,
+`${userHome}`, and `${pathSeparator}` (also `${/}`). The workspace is the
+directory containing the JSON file, or the parent of its `.vscode`, `.cursor`,
+or `.mcphub` directory. Relative `cwd` values use Neovim's working directory.
+
+The preview imports the values resolved when it opened; substitutions in
+arguments are shown as placeholders. Unset variables, command substitutions,
+JSON comments, and unsupported per-server settings are reported as errors.
 
 ### Tool access
 
@@ -227,10 +233,9 @@ require("mcp-client").setup({
 
 ## Native servers and the trust model
 
-A native server is an **in-process** MCP server: a plain Lua table with
-`tools` / `resources` / `prompts` sub-tables of Lua functions. It answers
-`tools/call`, `resources/read`, and `prompts/get` by calling those functions
-directly — no subprocess, no network.
+A native server runs in-process. Its `tools`, `resources`, and `prompts`
+tables map names or URIs to Lua handlers. Plain functions return their
+result synchronously.
 
 ```lua
 -- my/native/server.lua
@@ -253,6 +258,33 @@ return {
   prompts = {},
 }
 ```
+
+For deferred work, use `{ async = true, handler = function(params, done, ctx) ... end }`
+in any of those tables. Call `done(nil, result)` or `done(err)` when finished.
+The client accepts only the first completion and drops late results after a
+disconnect, cancellation, or `request_timeout`. The context exposes
+`ctx.is_finished()`, `ctx.progress(value, total, message)`, and `ctx.log(level, message)`.
+
+Register parameterized resources in `resource_templates`:
+
+```lua
+resource_templates = {
+  ["notes://entry{/id}"] = {
+    name = "Read a note",
+    async = true,
+    handler = function(params, done)
+      vim.schedule(function()
+        done(nil, { contents = {
+          { uri = params.uri, text = "Note " .. params.variables.id },
+        } })
+      end)
+    end,
+  },
+},
+```
+
+Native templates support separated `{variable}` and `{/variable}` expressions.
+The handler receives the requested `uri` and the decoded `variables`.
 
 > **Trust model (read this):** a native server's functions run **in your Neovim
 > process, with full Neovim/Lua privilege** — the same access your own config
@@ -401,9 +433,11 @@ Both adapters read tool/resource listings from the live client registry, so a
 server that connects or disconnects after startup is reflected on the next tool
 resolution.
 
-In CodeCompanion chat, use `/mcp_resources` to choose a resource and add its
-text to the draft. Avante publishes remote slash commands as soon as discovery
-finishes.
+Use `/mcp_resources` in CodeCompanion or `/mcp:resources` in Avante to attach
+resource text. Both pickers list static resources and templates and prompt for
+template variables. Remote templates support scalar URI expressions, including
+query parameters. Synchronous native resources remain available as
+CodeCompanion editor context.
 
 The adapters preserve text, structured content, resource links, and tool errors.
 CodeCompanion attaches images when the chat adapter supports vision. Avante
@@ -426,9 +460,11 @@ that exceed provider name limits or collide may receive a different name.
 | `:MCPLogout <server>`    | Delete a server's stored token and disconnect it. |
 
 In `:MCP`, use `t` to toggle the server or tool under the cursor, `a` to set
-a tool's approval, `<Enter>` to test it with JSON arguments, `r` to refresh,
-and `q` to close. Overrides are saved under `stdpath("state")/mcp-client/policy`.
-They do not change Lua configuration or re-enable tools excluded by its filters.
+a tool's approval, `<Enter>` to test it with JSON arguments, `l` to show the
+server's recent logs, `r` to refresh, and `q` to close. Active tool calls show
+progress under their server, including calls from either chat adapter. The log
+view keeps recent connection and auth events, server log messages, and stdio
+stderr in memory. Overrides are saved under `stdpath("state")/mcp-client/policy`.
 
 ---
 
@@ -494,10 +530,11 @@ Each client object exposes `id`, `name`, `config`, `transport`
 (`"stdio"`, `"streamable_http"`, `"legacy_sse"`, or `"native"`), and for
 remote servers `era` (`"modern"` or `"legacy"`), `protocol_version`,
 `server_info`, `server_capabilities`, `instructions`, and `pid` (stdio).
-Methods: `is_stopped()`, `state()`, `request(rpc, cb)`, `notify(rpc)`,
+Methods: `is_stopped()`, `state()`, `request(rpc, cb, opts?)`, `notify(rpc)`,
 `stderr()` (stdio), and `disconnect()`. `request` handles the protocol era for
 you — request metadata, header mirroring, and `input_required` retries — so
-callers send plain JSON-RPC.
+callers send plain JSON-RPC. Pass `opts.on_progress` to receive
+`{ progress, total?, message? }` updates before the result.
 
 ## Development
 

@@ -445,6 +445,47 @@ describe("adapters.codecompanion (extension: tool + editor_context translation)"
     assert.are.equal("### remote://thing\nremote content", text)
   end)
 
+  it("expands query variables from a remote template without double-encoding the read URI", function()
+    local obj = { name = "query-templates" }
+    local uri
+    function obj:is_stopped()
+      return false
+    end
+    function obj:request(message, callback)
+      if message.method == "resources/templates/list" then
+        return callback(nil, { resourceTemplates = { { uriTemplate = "doc://{section}{?q,limit}" } } })
+      end
+      if message.method == "resources/read" then
+        uri = message.params.uri
+        return callback(nil, { contents = { { uri = uri, text = "matched document" } } })
+      end
+      callback("unsupported method")
+    end
+    client.register_native(obj)
+
+    require("mcp-client.adapters.codecompanion").setup()
+    local text
+    local original_select, original_input = vim.ui.select, vim.ui.input
+    vim.ui.select = function(choices, _, callback)
+      callback(choices[1])
+    end
+    local values = { ["section: "] = "A B", ["q: "] = "x/y & z", ["limit: "] = "" }
+    vim.ui.input = function(opts, callback)
+      callback(values[opts.prompt])
+    end
+    local ok, err = pcall(fake_config.interactions.chat.slash_commands.mcp_resources.callback, {
+      prompt = {
+        add = function(_, data)
+          text = data.content
+        end,
+      },
+    })
+    vim.ui.select, vim.ui.input = original_select, original_input
+    assert.is_true(ok, err)
+    assert.are.equal("doc://A%20B?q=x%2Fy%20%26%20z", uri)
+    assert.are.equal("### " .. uri .. "\nmatched document", text)
+  end)
+
   it("edge case: zero connected clients means no tools or editor_context entries, not an error", function()
     local codecompanion_adapter = require("mcp-client.adapters.codecompanion")
     assert.has_no.errors(function()

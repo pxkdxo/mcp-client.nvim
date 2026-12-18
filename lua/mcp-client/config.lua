@@ -17,6 +17,7 @@ local commands = require("mcp-client.commands")
 local mcp_client = require("mcp-client.client")
 local native = require("mcp-client.native")
 local policy = require("mcp-client.policy")
+local activity = require("mcp-client.activity")
 local tls = require("mcp-client.transport.tls")
 local token_store = require("mcp-client.auth.token_store")
 
@@ -226,6 +227,7 @@ local function connect_server(name, server_config, opts)
     is_current = is_current,
     on_connect = function(_client_object, err)
       if err and is_current() then
+        activity.log(tool_policy, "error", err)
         local msg = string.format("mcp-client: failed to connect server %q: %s", name, tostring(err))
         -- Append a concrete next step for the two credential-related
         -- failure shapes, rather than leaving the user with a dead end.

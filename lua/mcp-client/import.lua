@@ -11,8 +11,24 @@ local function object(value)
   return type(value) == "table" and not vim.islist(value)
 end
 
-local function literal(value)
-  return type(value) == "string" and not value:find("%z") and not value:find("${", 1, true)
+local function string_value(value)
+  return type(value) == "string" and not value:find("%z")
+end
+
+local function variables(path)
+  local workspace = vim.fs.dirname(path)
+  if vim.tbl_contains({ ".vscode", ".cursor", ".mcphub" }, vim.fs.basename(workspace)) then
+    workspace = vim.fs.dirname(workspace)
+  end
+  local separator = package.config:sub(1, 1)
+  return {
+    cwd = vim.fn.getcwd(),
+    workspaceFolder = workspace,
+    workspaceFolderBasename = vim.fs.basename(workspace),
+    userHome = vim.uv.os_homedir(),
+    pathSeparator = separator,
+    ["/"] = separator,
+  }
 end
 
 local function decode_servers(text)
@@ -30,7 +46,7 @@ local function decode_servers(text)
   return servers
 end
 
-local function convert(name, server)
+local function convert(name, server, builtins)
   local function require_field(valid, field, expected)
     if not valid then
       error(string.format("server %s: %s %s", vim.json.encode(name), field, expected), 0)
@@ -51,40 +67,72 @@ local function convert(name, server)
   require_field(server.disabled == nil or type(server.disabled) == "boolean", "disabled", "must be a boolean")
 
   local fields = stdio and stdio_fields or http_fields
-  local result = {}
-  for field, value in pairs(server) do
-    if fields[field] then
-      result[field] = value
-    else
-      require_field(field == "type" or field == "disabled", vim.json.encode(field), "is not supported by JSON import")
-    end
+  for field in pairs(server) do
+    require_field(
+      fields[field] or field == "type" or field == "disabled",
+      vim.json.encode(field),
+      "is not supported by JSON import"
+    )
   end
 
+  local function expand(value, field)
+    require_field(string_value(value), field, "must be a string")
+    require_field(
+      not value:gsub("%${[^{}]*}", ""):find("${", 1, true),
+      field,
+      "contains a malformed variable expression"
+    )
+    return (
+      value:gsub("%${([^{}]*)}", function(key)
+        local env = key:match("^env:([A-Za-z_][A-Za-z0-9_]*)$") or key:match("^([A-Za-z_][A-Za-z0-9_]*)$")
+        require_field(
+          builtins[key] ~= nil or env ~= nil,
+          field,
+          "uses an unsupported variable " .. vim.json.encode(key)
+        )
+        local resolved = builtins[key] or vim.env[env]
+        require_field(resolved ~= nil, field, "references an unset variable " .. vim.json.encode(key))
+        return resolved
+      end)
+    )
+  end
+
+  local result = {}
   if stdio then
-    require_field(literal(server.command) and server.command:find("%S"), "command", "must be a literal executable name")
-    require_field(server.cwd == nil or (literal(server.cwd) and server.cwd ~= ""), "cwd", "must be a literal path")
+    result.command = expand(server.command, "command")
+    require_field(result.command:find("%S"), "command", "must be an executable name")
     require_field(server.args == nil or vim.islist(server.args), "args", "must be an array")
-    for _, arg in ipairs(server.args or {}) do
-      require_field(literal(arg), "args", "must contain literal strings")
+    if server.args then
+      result.args = vim.tbl_map(function(arg)
+        return expand(arg, "args")
+      end, server.args)
     end
     require_field(server.env == nil or object(server.env), "env", "must be an object")
-    for key, value in pairs(server.env or {}) do
-      require_field(
-        key ~= "" and not key:find("[=%z]") and literal(value),
-        "env",
-        "must contain literal strings with valid variable names"
-      )
+    if server.env then
+      result.env = {}
+      for key, value in pairs(server.env) do
+        require_field(key ~= "" and not key:find("[=%z]"), "env", "contains an invalid variable name")
+        result.env[key] = expand(value, "env")
+      end
     end
-    result.cwd = vim.fn.fnamemodify(server.cwd or vim.fn.getcwd(), ":p")
+    local cwd = server.cwd == nil and builtins.cwd or expand(server.cwd, "cwd")
+    require_field(cwd ~= "", "cwd", "must be a path")
+    result.cwd = vim.fn.fnamemodify(cwd, ":p")
   else
-    require_field(literal(server.url) and tls.parse_url(server.url), "url", "must be a literal HTTP(S) endpoint")
+    result.url = expand(server.url, "url")
+    require_field(tls.parse_url(result.url), "url", "must resolve to an HTTP(S) endpoint")
     require_field(server.headers == nil or object(server.headers), "headers", "must be an object")
-    for key, value in pairs(server.headers or {}) do
-      require_field(
-        transport.is_header_name(key) and literal(value) and not value:find("[\r\n]"),
-        "headers",
-        "must contain literal strings with valid header names and values"
-      )
+    if server.headers then
+      result.headers = {}
+      for key, value in pairs(server.headers) do
+        local expanded = expand(value, "headers")
+        require_field(
+          transport.is_header_name(key) and not expanded:find("[\r\n]"),
+          "headers",
+          "must contain valid header names and values"
+        )
+        result.headers[key] = expanded
+      end
     end
   end
 
@@ -94,7 +142,7 @@ local function convert(name, server)
   return result
 end
 
-function M.load(path)
+local function load(path)
   local stat = vim.uv.fs_stat(path)
   if not stat or stat.type ~= "file" then
     return nil, "expected a readable JSON file: " .. vim.json.encode(path)
@@ -108,25 +156,31 @@ function M.load(path)
   if not text then
     return nil, read_err
   end
-  local ok, servers = pcall(function()
+  local ok, servers, source = pcall(function()
     local entries = decode_servers(text)
+    local builtins = variables(path)
     local names = vim.tbl_keys(entries)
     table.sort(names)
     local converted = {}
     for _, name in ipairs(names) do
-      converted[name] = convert(name, entries[name])
+      converted[name] = convert(name, entries[name], builtins)
     end
-    return converted
+    return converted, entries
   end)
   if not ok then
     return nil, servers
   end
-  return servers
+  return servers, nil, source
+end
+
+function M.load(path)
+  local servers, err = load(path)
+  return servers, err
 end
 
 function M.preview(path)
   path = vim.fn.fnamemodify(path, ":p")
-  local entries, err = M.load(path)
+  local entries, err, source = load(path)
   if not entries then
     return vim.notify("mcp-client: " .. err, vim.log.levels.WARN)
   end
@@ -143,7 +197,7 @@ function M.preview(path)
       imports[name] = entry
       lines[#lines + 1] = vim.json.encode(name) .. (entry.tool_policy and "  [disabled]" or "")
       if entry.command then
-        lines[#lines + 1] = "  argv: " .. vim.json.encode(vim.list_extend({ entry.command }, entry.args or {}))
+        lines[#lines + 1] = "  argv: " .. vim.json.encode(vim.list_extend({ entry.command }, source[name].args or {}))
         lines[#lines + 1] = "  cwd:  " .. vim.json.encode(entry.cwd)
         if entry.env then
           local keys = vim.tbl_keys(entry.env)
@@ -154,7 +208,7 @@ function M.preview(path)
         local endpoint = tls.parse_url(entry.url)
         lines[#lines + 1] = "  URL: "
           .. endpoint.origin
-          .. endpoint.path
+          .. (source[name].url:find("${", 1, true) and "/[expanded path hidden]" or endpoint.path)
           .. (endpoint.query ~= "" and "?[hidden]" or "")
         if entry.headers then
           local keys = vim.tbl_keys(entry.headers)

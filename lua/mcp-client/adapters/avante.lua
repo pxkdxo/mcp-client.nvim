@@ -34,18 +34,16 @@
 --- synchronous `return result, err`, or (for async work) returning `nil,
 --- nil` and calling `opts.on_complete(result, err)` later.
 ---
---- A native client invokes its `request()` callback synchronously; a remote
---- client always invokes it asynchronously. `func` below never tries to
---- guess which kind of client it is calling -- it always drives the result
---- out through `opts.on_complete` and returns `nil, nil` immediately after
---- issuing the request. That is a valid "this tool is asynchronous"
---- response even on the synchronous native path.
+--- `func` always reports the result via `opts.on_complete`, whether the
+--- request completes synchronously or asynchronously.
 
 local client = require("mcp-client.client")
 local rpc = require("mcp-client.rpc")
 local common = require("mcp-client.adapters.common")
 local policy = require("mcp-client.policy")
+local resources = require("mcp-client.resources")
 local tool_calls = require("mcp-client.tools")
+local activity = require("mcp-client.activity")
 
 local M = {}
 local tool_name = common.names("__")
@@ -160,7 +158,12 @@ local function build_tool_spec(mcp_client, tool_info, instructions)
           end
           on_complete(result.text, nil)
         end
-      end, opts and opts.is_cancelled)
+      end, {
+        is_cancelled = opts and opts.is_cancelled,
+        on_progress = on_log and function(update)
+          on_log(activity.progress_text(update))
+        end,
+      })
 
       -- nil, nil signals "asynchronous; wait for on_complete" -- correct
       -- for both native and remote clients.
@@ -379,6 +382,45 @@ end
 --- without touching any entry a user configured directly.
 local MCP_PREFIX = "mcp:"
 
+local function resource_clients()
+  return vim.tbl_filter(function(mcp_client)
+    return policy.available(mcp_client) and (mcp_client.server_capabilities or {}).resources ~= nil
+  end, client.get_clients())
+end
+
+local resource_command = {
+  name = "mcp:resources",
+  description = "Add an MCP resource to the chat",
+  callback = function(sidebar)
+    local clients = resource_clients()
+    local choices, pending = {}, #clients * 2
+    local function pick()
+      resources.pick(choices, function(attachment)
+        sidebar:add_chat_history({ { role = "user", content = attachment } }, { visible = true })
+      end)
+    end
+    if pending == 0 then
+      return pick()
+    end
+    for _, mcp_client in ipairs(clients) do
+      for method, fields in pairs({
+        ["resources/list"] = { "resources", "uri" },
+        ["resources/templates/list"] = { "resourceTemplates", "uriTemplate" },
+      }) do
+        rpc.list_all(mcp_client, method, fields[1], function(err, items)
+          if not err and policy.available(mcp_client) then
+            resources.append_choices(choices, mcp_client, items, fields[2])
+          end
+          pending = pending - 1
+          if pending == 0 then
+            pick()
+          end
+        end)
+      end
+    end
+  end,
+}
+
 --- Lazily require Avante's real config module -- never at file load time --
 --- so this file keeps loading fine even when avante.nvim is not installed.
 --- Returns `nil` (rather than raising) if `avante.config` is not on the
@@ -433,6 +475,9 @@ function M.custom_slash_commands(cached_only)
     if not live[id] then
       prompt_requests[id] = nil
     end
+  end
+  if #resource_clients() > 0 then
+    commands[#commands + 1] = resource_command
   end
 
   local config = avante_config()
