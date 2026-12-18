@@ -19,6 +19,7 @@
 ---   prompts/get     params = { name, arguments }  -> prompts[name](arguments)
 
 local client = require("mcp-client.client")
+local policy = require("mcp-client.policy")
 
 local M = {}
 
@@ -105,7 +106,7 @@ end
 ---   resource_meta (table|nil) same shape as `tool_meta`, for `resources/list`
 ---   prompt_meta   (table|nil) same shape as `tool_meta`, for `prompts/list`
 --- @return table client object: id, name, is_stopped(), request(), notify()
-function M.register(config)
+function M.register(config, tool_policy)
   assert(type(config) == "table", "config table is required")
   assert(type(config.name) == "string" and config.name ~= "", "config.name is required")
 
@@ -124,6 +125,8 @@ function M.register(config)
     name = entry.name,
     config = config,
     transport = "native",
+    tool_policy = tool_policy or policy.new(config.name, config),
+    instructions = config.instructions,
   }
 
   function obj:is_stopped()

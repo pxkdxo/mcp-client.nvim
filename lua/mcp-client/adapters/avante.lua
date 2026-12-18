@@ -43,8 +43,12 @@
 
 local client = require("mcp-client.client")
 local rpc = require("mcp-client.rpc")
+local common = require("mcp-client.adapters.common")
+local policy = require("mcp-client.policy")
+local tool_calls = require("mcp-client.tools")
 
 local M = {}
+local tool_name = common.names("__")
 
 --- Avante's `custom_tools` contract is synchronous: `Config.custom_tools` is
 --- called with no callback and its return value used immediately. A remote
@@ -79,41 +83,63 @@ end
 --- degrade to an empty field list rather than erroring -- a tool with no
 --- declared schema is still callable, just without argument documentation.
 local function schema_to_param(input_schema)
-  local fields = {}
-  if type(input_schema) == "table" and type(input_schema.properties) == "table" then
-    local required = {}
-    if type(input_schema.required) == "table" then
-      for _, name in ipairs(input_schema.required) do
-        required[name] = true
+  input_schema = common.schema(input_schema)
+  local visiting = {}
+  local fields, field
+  fields = function(schema)
+    local result = {}
+    if type(schema) == "table" and type(schema.properties) == "table" then
+      local required = type(schema.required) == "table" and schema.required or {}
+      local names = vim.tbl_keys(schema.properties)
+      table.sort(names)
+      for _, name in ipairs(names) do
+        table.insert(result, field(name, schema.properties[name], not vim.tbl_contains(required, name)))
       end
     end
-    -- Sort for a deterministic field order (pairs() over `properties`
-    -- would otherwise vary run to run).
-    local names = {}
-    for name in pairs(input_schema.properties) do
-      table.insert(names, name)
-    end
-    table.sort(names)
-    for _, name in ipairs(names) do
-      local prop = input_schema.properties[name] or {}
-      table.insert(fields, {
-        name = name,
-        description = prop.description,
-        type = prop.type or "string",
-        optional = not required[name],
-      })
-    end
+    return result
   end
-  return { type = "table", fields = fields }
+  field = function(name, schema, optional)
+    schema = type(schema) == "table" and schema or {}
+    local reference = type(schema["$ref"]) == "string" and schema["$ref"]:match("^#(/.*)$")
+    if reference then
+      local target = input_schema
+      for part in reference:gmatch("/([^/]*)") do
+        local key = part:gsub("~1", "/"):gsub("~0", "~")
+        target = type(target) == "table" and target[key] or nil
+      end
+      if type(target) == "table" and not visiting[target] then
+        visiting[target] = true
+        local resolved = field(name, vim.tbl_extend("force", target, schema, { ["$ref"] = false }), optional)
+        visiting[target] = nil
+        return resolved
+      end
+    end
+    local result = {
+      name = name,
+      description = schema.description,
+      type = schema.type or (schema.properties and "object") or (schema.items and "array") or "string",
+      optional = optional,
+      choices = schema.enum,
+      default = schema.default,
+    }
+    if result.type == "object" then
+      result.fields = fields(schema)
+    elseif result.type == "array" and type(schema.items) == "table" then
+      result.items = field("item", schema.items, false)
+    end
+    return result
+  end
+  return { type = "table", fields = fields(input_schema) }
 end
 
 --- Build one Avante `AvanteLLMTool` entry for a single MCP tool exposed by
 --- `mcp_client`. Names include the configured server name so equal upstream
 --- tool names from different backends remain independently callable.
-local function build_tool_spec(mcp_client, tool_info)
+local function build_tool_spec(mcp_client, tool_info, instructions)
+  local description = tool_info.description or ("MCP tool " .. tool_info.name)
   return {
-    name = "mcp_" .. mcp_client.name .. "__" .. tool_info.name,
-    description = tool_info.description or ("MCP tool " .. tool_info.name),
+    name = tool_name(mcp_client, tool_info.name),
+    description = instructions and (description .. "\n\n" .. instructions) or description,
     param = schema_to_param(tool_info.inputSchema),
     returns = {
       { name = "result", description = "Result of the MCP tool call", type = "string" },
@@ -127,42 +153,14 @@ local function build_tool_spec(mcp_client, tool_info)
         on_log("calling " .. tool_info.name .. " on " .. mcp_client.name)
       end
 
-      -- Defense-in-depth against a client that throws synchronously
-      -- out of request() instead of reporting errors via callback.
-      local ok, call_err = pcall(function()
-        mcp_client:request({
-          jsonrpc = "2.0",
-          id = rpc.next_id(),
-          method = "tools/call",
-          -- arguments defaults to vim.empty_dict() (not {}) so a
-          -- zero-argument tool call serializes `arguments` as a JSON
-          -- object `{}`, not an array `[]` a strict server would reject.
-          params = { name = tool_info.name, arguments = input or vim.empty_dict() },
-        }, function(err, result, _response)
-          if not on_complete then
-            return
+      tool_calls.call(mcp_client, tool_info.name, input, "Avante", function(err, result)
+        if on_complete then
+          if err or result.is_error then
+            return on_complete(nil, err or result.text)
           end
-          if err then
-            return on_complete(nil, tostring(err))
-          end
-          -- Unwrap the JSON-RPC envelope for a remote client so the
-          -- tool's own output is surfaced, not the wrapper (a native
-          -- client already returns the bare payload).
-          local payload = rpc.unwrap_result(result)
-          local result_str
-          if type(payload) == "string" then
-            result_str = payload
-          elseif payload ~= nil then
-            result_str = vim.json.encode(payload)
-          else
-            result_str = ""
-          end
-          on_complete(result_str, nil)
-        end)
-      end)
-      if not ok and on_complete then
-        on_complete(nil, tostring(call_err))
-      end
+          on_complete(result.text, nil)
+        end
+      end, opts and opts.is_cancelled)
 
       -- nil, nil signals "asynchronous; wait for on_complete" -- correct
       -- for both native and remote clients.
@@ -183,11 +181,23 @@ end
 ---   })
 function M.custom_tools()
   local tools = {}
-  for _, mcp_client in ipairs(client.get_clients()) do
-    if not mcp_client:is_stopped() then
+  local clients = client.get_clients()
+  table.sort(clients, function(a, b)
+    return (a.config_key or a.name) < (b.config_key or b.name)
+  end)
+  for _, mcp_client in ipairs(clients) do
+    if policy.available(mcp_client) then
       refresh_client_tools(mcp_client)
+      local instructions = common.instructions(mcp_client)
       for _, tool_info in ipairs(tools_cache[mcp_client.id] or {}) do
-        table.insert(tools, build_tool_spec(mcp_client, tool_info))
+        if
+          type(tool_info) == "table"
+          and type(tool_info.name) == "string"
+          and policy.visible(mcp_client.tool_policy, tool_info.name)
+        then
+          table.insert(tools, build_tool_spec(mcp_client, tool_info, instructions))
+          instructions = nil
+        end
       end
     else
       -- A stopped client contributes nothing, and its stale cache
@@ -252,7 +262,7 @@ local function refresh_client_prompts(mcp_client)
       return
     end
     prompt_requests[id] = nil
-    if err or mcp_client:is_stopped() then
+    if err or not policy.available(mcp_client) then
       return
     end
     prompts_cache[id] = prompts
@@ -334,6 +344,9 @@ local function build_prompt_command(mcp_client, prompt_info)
     --- path for a `cb`-mediated return into the normal LLM turn --
     --- rendering is entirely this callback's own responsibility.
     callback = function(sidebar, args)
+      if not policy.available(mcp_client) then
+        return vim.notify("mcp-client: server is disabled or unavailable", vim.log.levels.WARN)
+      end
       local arguments = build_prompt_arguments(prompt_info, args)
       local ok, call_err = pcall(function()
         mcp_client:request({
@@ -401,7 +414,7 @@ function M.custom_slash_commands(cached_only)
   local commands = {}
   local live = {}
   for _, mcp_client in ipairs(client.get_clients()) do
-    if not mcp_client:is_stopped() then
+    if policy.available(mcp_client) then
       live[mcp_client.id] = true
       if not cached_only then
         refresh_client_prompts(mcp_client)
@@ -448,6 +461,13 @@ end
 --- downstream" -- callable from an `MCPAttach`/`MCPDetach` autocmd exactly
 --- like that sibling adapter's own `refresh()`.
 function M.refresh()
+  vim.api.nvim_create_autocmd("User", {
+    group = vim.api.nvim_create_augroup("MCPClientAvante", { clear = true }),
+    pattern = "MCPPolicyChanged",
+    callback = function()
+      M.custom_slash_commands()
+    end,
+  })
   return M.custom_slash_commands()
 end
 

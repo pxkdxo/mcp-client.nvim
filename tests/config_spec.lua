@@ -335,7 +335,7 @@ describe("config.setup (orchestration)", function()
         return entry.name
       end, created)
       table.sort(names)
-      assert.are.same({ "MCPAuth", "MCPLogout", "MCPReconnect", "MCPStatus" }, names)
+      assert.are.same({ "MCP", "MCPAuth", "MCPImport", "MCPLogout", "MCPReconnect", "MCPStatus" }, names)
     end)
   end)
 

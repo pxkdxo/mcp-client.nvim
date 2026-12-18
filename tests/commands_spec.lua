@@ -532,7 +532,7 @@ describe("commands (MCPAuth target resolution + completion)", function()
   end)
 
   describe("register", function()
-    it("registers :MCPAuth, :MCPReconnect, :MCPLogout, and :MCPStatus", function()
+    it("registers the management, auth, reconnect, logout, and status commands", function()
       local created = {}
       local real_create = vim.api.nvim_create_user_command
       vim.api.nvim_create_user_command = function(name, callback, opts)
@@ -543,7 +543,10 @@ describe("commands (MCPAuth target resolution + completion)", function()
       vim.api.nvim_create_user_command = real_create
       assert.is_true(ok, err)
 
-      assert.are.same({ "MCPAuth", "MCPLogout", "MCPReconnect", "MCPStatus" }, vim.fn.sort(vim.tbl_keys(created)))
+      assert.are.same(
+        { "MCP", "MCPAuth", "MCPImport", "MCPLogout", "MCPReconnect", "MCPStatus" },
+        vim.fn.sort(vim.tbl_keys(created))
+      )
       assert.are.equal("?", created.MCPAuth.opts.nargs)
       assert.are.equal("?", created.MCPReconnect.opts.nargs)
       assert.are.equal(1, created.MCPLogout.opts.nargs)

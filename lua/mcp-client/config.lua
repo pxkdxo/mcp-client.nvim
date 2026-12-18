@@ -16,6 +16,7 @@
 local commands = require("mcp-client.commands")
 local mcp_client = require("mcp-client.client")
 local native = require("mcp-client.native")
+local policy = require("mcp-client.policy")
 local tls = require("mcp-client.transport.tls")
 local token_store = require("mcp-client.auth.token_store")
 
@@ -27,18 +28,24 @@ local M = {}
 local state = {
   servers = {}, ---@type table<string, { url: string|nil, command: string|nil, token_store: table|nil, connect_config: table|nil }>
   native_servers = {}, ---@type string[]
+  server_defaults = {},
 }
 
 --- Public, read-only view of the setup record for health.lua. Per-server
---- entries expose only `{url, command, token_store}` -- never `connect_config`, which
+--- entries expose connection settings and status, never `connect_config`, which
 --- can carry a plaintext credential in `.headers`. Returns a fresh table
 --- (never the live internal one) so a caller cannot reach the withheld field
 --- by walking the returned object's metatable/internals either.
---- @return table { servers = table<string, {url, command, token_store}>, native_servers = string[] }
+--- @return table { servers = table<string, {url, command, token_store, enabled}>, native_servers = string[] }
 function M.state()
   local servers = {}
   for name, record in pairs(state.servers) do
-    servers[name] = { url = record.url, command = record.command, token_store = record.token_store }
+    servers[name] = {
+      url = record.url,
+      command = record.command,
+      token_store = record.token_store,
+      enabled = policy.enabled(record.tool_policy),
+    }
   end
   return { servers = servers, native_servers = state.native_servers }
 end
@@ -72,6 +79,11 @@ function M._connect_config(name)
   return record and record.connect_config or nil
 end
 
+function M._tool_policy(name)
+  local record = state.servers[name]
+  return record and record.tool_policy
+end
+
 --- Issue a guard for the latest dial of a configured server.
 function M._begin_connection(name)
   local record = assert(state.servers[name], "server is not configured")
@@ -93,7 +105,7 @@ end
 --- start of each `setup()`. Does not tear down live clients -- that is
 --- `client._reset_registry()`'s job.
 function M._reset()
-  state = { servers = {}, native_servers = {} }
+  state = { servers = {}, native_servers = {}, server_defaults = {} }
 end
 
 --- Record a server in the state table (used by setup, and directly by health specs
@@ -175,6 +187,7 @@ end
 --- notification -- including, for the fail-closed no-token case, the
 --- concrete steps the user can take to authenticate.
 local function connect_server(name, server_config, opts)
+  assert(type(name) == "string" and name ~= "", "server config keys must be non-empty strings")
   local has_url = type(server_config.url) == "string" and server_config.url ~= ""
   local has_command = type(server_config.command) == "string" and server_config.command ~= ""
   assert(
@@ -188,21 +201,28 @@ local function connect_server(name, server_config, opts)
   -- caller set; per-server handlers override the setup-wide ones key by key.
   local connect_config = vim.tbl_extend("force", {}, server_config)
   connect_config.name = server_config.name or name
+  assert(type(connect_config.name) == "string" and connect_config.name ~= "", "server name must be a non-empty string")
   connect_config.handlers = vim.tbl_extend("force", opts.handlers or {}, server_config.handlers or {})
   if store then
     connect_config.auth = vim.tbl_extend("force", server_config.auth or {}, { token_store = store })
   end
+  local tool_policy = policy.new(name, connect_config, opts.tool_policy)
 
   state.servers[name] = {
     url = server_config.url,
     command = server_config.command,
     token_store = store,
     connect_config = connect_config,
+    tool_policy = tool_policy,
   }
 
+  if not policy.enabled(tool_policy) then
+    return
+  end
   local is_current = M._begin_connection(name)
   mcp_client.connect(connect_config, {
     config_key = name,
+    tool_policy = tool_policy,
     is_current = is_current,
     on_connect = function(_client_object, err)
       if err and is_current() then
@@ -256,6 +276,35 @@ local function connect_server(name, server_config, opts)
   })
 end
 
+function M._has_server(name)
+  if state.servers[name] or vim.tbl_contains(state.native_servers, name) then
+    return true
+  end
+  for _, record in pairs(state.servers) do
+    if record.connect_config and record.connect_config.name == name then
+      return true
+    end
+  end
+  return #mcp_client.get_clients({ name = name }) > 0
+end
+
+function M._import_servers(servers)
+  local names = vim.tbl_keys(servers)
+  table.sort(names)
+  for _, name in ipairs(names) do
+    if M._has_server(name) then
+      return nil, string.format("server %q was added while this preview was open; reopen the import", name)
+    end
+  end
+  for _, name in ipairs(names) do
+    connect_server(name, servers[name], state.server_defaults)
+  end
+  if #names > 0 then
+    policy.changed()
+  end
+  return #names
+end
+
 --- The single glue entrypoint, delegated to from
 --- `require("mcp-client").setup(opts)`.
 ---
@@ -287,6 +336,7 @@ function M.setup(opts)
   -- connections/native registrations alongside it.
   M._reset()
   mcp_client._reset_registry()
+  state.server_defaults = { handlers = opts.handlers, token_store = opts.token_store, tool_policy = opts.tool_policy }
 
   -- Native, in-process servers registered first so they are already in
   -- get_clients() when adapters/health run.
@@ -299,14 +349,14 @@ function M.setup(opts)
       )
       local server = vim.tbl_extend("force", {}, server_config)
       server.name = server_config.name or key
-      native.register(server)
+      native.register(server, policy.new(key, server, opts.tool_policy))
       M._record_native(server.name)
     end
   end
 
   -- Remote servers, each with its resolved TokenStore.
   for name, server_config in pairs(collect_servers(opts)) do
-    connect_server(name, server_config, opts)
+    connect_server(name, server_config, state.server_defaults)
   end
 
   -- Register :MCPAuth once state is populated so its no-argument

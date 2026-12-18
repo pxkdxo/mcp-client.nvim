@@ -12,4 +12,8 @@ function M.setup(opts)
   return require("mcp-client.config").setup(opts)
 end
 
+function M.load_servers(path)
+  return require("mcp-client.import").load(vim.fn.fnamemodify(path, ":p"))
+end
+
 return M

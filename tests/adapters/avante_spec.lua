@@ -84,8 +84,56 @@ local function make_throwing_client(name)
 end
 
 describe("adapters.avante (custom_tools translation)", function()
+  local select = vim.ui.select
+  before_each(function()
+    vim.ui.select = function(_, _, callback)
+      callback("Allow once")
+    end
+  end)
+
   after_each(function()
+    vim.ui.select = select
     client._reset_registry()
+  end)
+
+  it("projects nested input fields and reports an MCP tool error using the original tool name", function()
+    local name = "lookup." .. string.rep("a", 65)
+    native.register({
+      name = "lookup service",
+      instructions = "Use a document ID.",
+      tools = {
+        [name] = function(args)
+          return {
+            isError = true,
+            content = { { type = "text", text = "Missing " .. args.filters[1].id } },
+            structuredContent = { code = 404 },
+          }
+        end,
+      },
+      tool_meta = {
+        [name] = {
+          inputSchema = {
+            properties = { filters = { type = "array", items = { ["$ref"] = "#/$defs/filter" } } },
+            ["$defs"] = {
+              filter = { type = "object", properties = { id = { type = "string" } }, required = { "id" } },
+            },
+          },
+        },
+      },
+    })
+    local tool = avante.custom_tools()[1]
+    assert.is_true(#tool.name <= 64)
+    assert.matches("^[A-Za-z0-9_-]+$", tool.name)
+    assert.matches("Use a document ID.", tool.description, 1, true)
+    local item = tool.param.fields[1].items.fields[1]
+    assert.are.equal("id", item.name)
+    assert.is_false(item.optional)
+    tool.func({ filters = { { id = "abc" } } }, {
+      on_complete = function(result, err)
+        assert.is_nil(result)
+        assert.are.equal('Missing abc\n\n{"code":404}', err)
+      end,
+    })
   end)
 
   it("has zero direct server or transport knowledge: does not require transport/* modules", function()

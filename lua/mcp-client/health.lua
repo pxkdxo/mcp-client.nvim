@@ -127,6 +127,9 @@ end
 
 --- Report connection + auth status for one configured server.
 local function report_hub(reporter, name, record)
+  if record.enabled == false then
+    return reporter.info(string.format("server %q: disabled", name))
+  end
   local obj = mcp_client.get_clients({ config_key = name })[1]
 
   if not obj then

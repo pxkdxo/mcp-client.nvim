@@ -55,8 +55,12 @@
 
 local client = require("mcp-client.client")
 local rpc = require("mcp-client.rpc")
+local common = require("mcp-client.adapters.common")
+local policy = require("mcp-client.policy")
+local tool_calls = require("mcp-client.tools")
 
 local M = {}
+local tool_name = common.names("_")
 
 --- Namespace CodeCompanion tool/editor-context entries with this prefix so
 --- multiple clients' entries can never collide with each other or with a
@@ -120,42 +124,52 @@ local function refresh_client_resources(mcp_client)
   refresh_listing(resources_cache, mcp_client, "resources/list", "resources")
 end
 
---- MCP's `inputSchema` is already standard JSON Schema, and CodeCompanion's
---- tool `schema.function.parameters` expects exactly that shape untouched,
---- so no field-by-field translation is needed. A tool with no declared
---- schema still gets a minimal, valid empty-object schema so it remains
---- callable (just without argument documentation for the LLM).
 local function tool_parameters(input_schema)
   if type(input_schema) == "table" then
-    return input_schema
+    return common.schema(input_schema)
   end
-  return { type = "object", properties = {} }
+  return { type = "object", properties = vim.empty_dict() }
 end
 
---- Render an MCP tool result's `content` (or the plain result CodeCompanion
---- passes through the `(err, result, response)` callback) into the plain
---- string `output.data` this adapter's `output` handlers expect.
-local function render_result(result)
-  if type(result) == "string" then
-    return result
-  elseif type(result) == "table" and type(result.content) == "table" then
-    if #result.content == 1 and result.content[1].type == "text" then
-      return result.content[1].text
-    end
-    return vim.inspect(result.content)
-  elseif result ~= nil then
-    return vim.json.encode(result)
+local function add_tool_output(tool, lines, meta, legacy_lines, failed)
+  local modern = type(meta) == "table" and meta.tools
+  local chat = modern and meta.tools.chat or lines.chat
+  local output = modern and lines or legacy_lines
+  local result = output and output[#output]
+  local text = type(result) == "table" and result.text or result or ""
+  if failed then
+    text = "MCP tool execution failed:\n" .. text
   end
-  return ""
+  if modern then
+    chat:add_tool_output(tool, { content = text })
+  else
+    chat:add_tool_output(tool, text, text)
+  end
+  if
+    type(result) == "table"
+    and chat.add_image_message
+    and chat.adapter
+    and chat.adapter.opts
+    and chat.adapter.opts.vision
+  then
+    for _, image in ipairs(result.images) do
+      chat:add_image_message({
+        id = "mcp-image-" .. rpc.next_id(),
+        base64 = image.data,
+        mimetype = image.mimeType,
+      }, { source = "mcp-client" })
+    end
+  end
 end
 
 --- Build one CodeCompanion tool config entry (a `CodeCompanion.Tools.Tool`)
 --- for a single MCP tool exposed by `mcp_client`.
 local function build_tool_spec(mcp_client, tool_info)
-  local prefixed_name = NAME_PREFIX .. mcp_client.name .. "_" .. tool_info.name
+  local prefixed_name = tool_name(mcp_client, tool_info.name)
 
   return {
     name = prefixed_name,
+    opts = { require_approval_before = false },
     schema = {
       type = "function",
       ["function"] = {
@@ -168,51 +182,30 @@ local function build_tool_spec(mcp_client, tool_info)
       --- Always resolves via `opts.output_cb` and returns nothing,
       --- which is correct whether `mcp_client:request()`'s callback
       --- fires synchronously (native) or asynchronously (remote).
-      function(_tools, args, opts)
+      function(runtime, args, opts)
         local output_cb = opts and opts.output_cb
+        local chat = runtime.chat
+        local orchestrator = chat and chat.tool_orchestrator
 
-        local ok, call_err = pcall(function()
-          mcp_client:request({
-            jsonrpc = "2.0",
-            id = rpc.next_id(),
-            method = "tools/call",
-            -- arguments defaults to vim.empty_dict() (not {}) so a
-            -- zero-argument tool call serializes `arguments` as a JSON
-            -- object `{}`, not an array `[]` a strict server would reject.
-            params = { name = tool_info.name, arguments = args or vim.empty_dict() },
-          }, function(err, result, _response)
-            if not output_cb then
-              return
-            end
-            if err then
-              return output_cb({ status = "error", data = tostring(err) })
-            end
-            -- Unwrap the JSON-RPC envelope for a remote client so the
-            -- tool's own CallToolResult (content/isError) is read, not
-            -- the wrapper (a native client returns it directly).
-            local payload = rpc.unwrap_result(result)
-            if type(payload) == "table" and payload.isError then
-              return output_cb({ status = "error", data = render_result(payload) })
-            end
-            output_cb({ status = "success", data = render_result(payload) })
-          end)
+        tool_calls.call(mcp_client, tool_info.name, args, "CodeCompanion", function(err, result)
+          if output_cb then
+            output_cb({
+              status = (err or result.is_error) and "error" or "success",
+              data = err or (#result.images == 0 and result.text or result),
+            })
+          end
+        end, function()
+          return (orchestrator and orchestrator.cancelled)
+            or (chat and chat.bufnr and not vim.api.nvim_buf_is_valid(chat.bufnr))
         end)
-        if not ok and output_cb then
-          output_cb({ status = "error", data = tostring(call_err) })
-        end
       end,
     },
     output = {
-      prompt = function(self, _tools)
-        return string.format("Execute the MCP tool `%s`?", self.name)
+      success = function(self, stdout, meta, legacy_stdout)
+        add_tool_output(self, stdout, meta, legacy_stdout, false)
       end,
-      success = function(self, tools, _cmd, stdout)
-        local out = stdout and stdout[#stdout]
-        tools.chat:add_tool_output(self, out or "", out or "")
-      end,
-      error = function(self, tools, _cmd, stderr)
-        local out = stderr and stderr[#stderr]
-        tools.chat:add_tool_output(self, "MCP tool execution failed:\n" .. (out or ""), out or "")
+      error = function(self, stderr, meta, legacy_stderr)
+        add_tool_output(self, stderr, meta, legacy_stderr, true)
       end,
     },
   }
@@ -225,17 +218,21 @@ local function build_client_registration(mcp_client)
   local tool_configs = {}
   local names = {}
   for _, tool_info in ipairs(tools_cache[mcp_client.id] or {}) do
-    local spec = build_tool_spec(mcp_client, tool_info)
-    tool_configs[spec.name] = {
-      description = tool_info.description or spec.name,
-      callback = function()
-        return spec
-      end,
-      -- Not intended to be picked individually from a slash-command
-      -- style tool picker; grouped under the client's own group entry.
-      visible = false,
-    }
-    table.insert(names, spec.name)
+    if
+      type(tool_info) == "table"
+      and type(tool_info.name) == "string"
+      and policy.visible(mcp_client.tool_policy, tool_info.name)
+    then
+      local spec = build_tool_spec(mcp_client, tool_info)
+      tool_configs[spec.name] = {
+        description = tool_info.description or spec.name,
+        callback = function()
+          return spec
+        end,
+        visible = false,
+      }
+      table.insert(names, spec.name)
+    end
   end
 
   if #names == 0 then
@@ -246,12 +243,16 @@ local function build_client_registration(mcp_client)
   local group = {
     description = string.format("Tools from MCP client `%s`", mcp_client.name),
     tools = names,
+    system_prompt = common.instructions(mcp_client),
     opts = { collapse_tools = true },
   }
   return tool_configs, group
 end
 
 local function read_resource(mcp_client, resource, callback)
+  if not policy.available(mcp_client) then
+    return callback("MCP server is disabled or unavailable")
+  end
   mcp_client:request({
     jsonrpc = "2.0",
     id = rpc.next_id(),
@@ -263,7 +264,7 @@ local function read_resource(mcp_client, resource, callback)
     end
     local payload = rpc.unwrap_result(result)
     if type(payload) ~= "table" or type(payload.contents) ~= "table" then
-      return callback(nil, render_result(payload))
+      return callback(nil, tool_calls.result(payload).text)
     end
     local text = {}
     for _, item in ipairs(payload.contents) do
@@ -285,7 +286,7 @@ local resource_command = {
   callback = function(chat)
     local choices = {}
     for _, mcp_client in ipairs(client.get_clients()) do
-      if not mcp_client:is_stopped() then
+      if policy.available(mcp_client) then
         for _, resource in ipairs(resources_cache[mcp_client.id] or {}) do
           table.insert(choices, { client = mcp_client, resource = resource })
         end
@@ -331,6 +332,9 @@ local function build_editor_context_entry(mcp_client)
   return {
     description = string.format("Share resources from MCP client `%s`", mcp_client.name),
     callback = function()
+      if not policy.available(mcp_client) then
+        return "MCP server is disabled or unavailable."
+      end
       local resources = resources_cache[mcp_client.id] or {}
       if #resources == 0 then
         return string.format("No resources currently available from MCP client `%s`.", mcp_client.name)
@@ -356,13 +360,7 @@ end
 --- `NAME_PREFIX .. client name .. "_" .. prompt name` convention
 --- `build_tool_spec` uses.
 ---
---- Each `message.content` is, per MCP's `PromptMessage` shape, a single
---- content object (e.g. `{ type = "text", text = "..." }`), not the
---- `{ content = [...] }`-wrapped list shape `CallToolResult`/
---- `ReadResourceResult` use. It's wrapped into that one-element list shape
---- (`{ content = { message.content } }`) before calling `render_result`, so
---- the existing single-text-item and `vim.inspect` fallback branches handle
---- it correctly instead of falling through to the raw-JSON-encode branch.
+--- Wrap each prompt message's single content block for the result formatter.
 local function build_prompt_slash_command_entry(mcp_client, prompt_info)
   local prefixed_name = NAME_PREFIX .. mcp_client.name .. "_" .. prompt_info.name
 
@@ -380,10 +378,16 @@ local function build_prompt_slash_command_entry(mcp_client, prompt_info)
       --- immediately) and an async one (recursion happens whenever
       --- the user submits that argument's prompt).
       callback = function(chat)
+        if not policy.available(mcp_client) then
+          return vim.notify("mcp-client: server is disabled or unavailable", vim.log.levels.WARN)
+        end
         local arguments = vim.empty_dict()
         local declared = prompt_info.arguments or {}
 
         local function issue_request()
+          if not policy.available(mcp_client) then
+            return
+          end
           pcall(function()
             mcp_client:request({
               jsonrpc = "2.0",
@@ -401,7 +405,7 @@ local function build_prompt_slash_command_entry(mcp_client, prompt_info)
               for _, message in ipairs(payload.messages) do
                 chat:add_message({
                   role = message.role or "user",
-                  content = render_result({ content = { message.content } }),
+                  content = tool_calls.result({ content = { message.content } }).text,
                 })
               end
             end)
@@ -502,6 +506,9 @@ refresh = function(cached_only)
   end
 
   local clients = client.get_clients()
+  table.sort(clients, function(a, b)
+    return (a.config_key or a.name) < (b.config_key or b.name)
+  end)
   local live_ids = {}
   for _, mcp_client in ipairs(clients) do
     live_ids[mcp_client.id] = true
@@ -531,7 +538,7 @@ refresh = function(cached_only)
     config.interactions.shared.editor_context[NAME_PREFIX .. mcp_client.name] = build_editor_context_entry(mcp_client)
     registered_editor_context_ids[mcp_client.id] = mcp_client.name
 
-    if mcp_client:is_stopped() then
+    if not policy.available(mcp_client) then
       mcp.unregister_tools(mcp_client.id)
       tools_cache[mcp_client.id] = nil
       resources_cache[mcp_client.id] = nil
@@ -586,6 +593,13 @@ end
 --- accepted per the extension contract but this adapter needs no
 --- configuration of its own.
 function M.setup(_opts)
+  vim.api.nvim_create_autocmd("User", {
+    group = vim.api.nvim_create_augroup("MCPClientCodeCompanion", { clear = true }),
+    pattern = "MCPPolicyChanged",
+    callback = function()
+      refresh()
+    end,
+  })
   refresh()
 end
 

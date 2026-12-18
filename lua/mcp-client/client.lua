@@ -19,6 +19,7 @@ local stdio = require("mcp-client.transport.stdio")
 local tls = require("mcp-client.transport.tls")
 local transport_util = require("mcp-client.transport.util")
 local token_store = require("mcp-client.auth.token_store")
+local policy = require("mcp-client.policy")
 local refresh = require("mcp-client.auth.refresh")
 local handlers = require("mcp-client.handlers")
 local protocol = require("mcp-client.protocol")
@@ -863,6 +864,8 @@ local function make_client_object(entry)
   local obj = {
     id = entry.id,
     name = entry.name,
+    config_key = entry.config_key,
+    tool_policy = entry.tool_policy,
   }
   -- `transport` and `config` are read through a metatable so callers always
   -- see the current transport (after a transparent reconnect/reinitialize)
@@ -1059,6 +1062,7 @@ local function do_connect(config, opts, store)
       id = id,
       name = config.name or id,
       config_key = opts.config_key,
+      tool_policy = opts.tool_policy or policy.new(opts.config_key or config.name or id, config),
       config = config,
       description = {},
       _tool_headers = {},
@@ -1141,6 +1145,10 @@ end
 --- @param opts table  on_connect(client|nil, err|nil)
 function M.connect(config, opts)
   assert(type(config) == "table", "config table is required")
+  assert(
+    config.name == nil or (type(config.name) == "string" and config.name ~= ""),
+    "server name must be a non-empty string"
+  )
   local has_url = type(config.url) == "string" and config.url ~= ""
   local has_command = type(config.command) == "string" and config.command ~= ""
   assert(has_url ~= has_command, "exactly one of config.url or config.command is required")

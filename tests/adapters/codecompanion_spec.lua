@@ -84,8 +84,12 @@ end
 describe("adapters.codecompanion (extension: tool + editor_context translation)", function()
   local fake_mcp
   local fake_config
+  local select = vim.ui.select
 
   before_each(function()
+    vim.ui.select = function(_, _, callback)
+      callback("Allow once")
+    end
     fake_mcp = fresh_codecompanion_mcp()
     fake_config = fresh_codecompanion_config()
     package.loaded["codecompanion.mcp"] = fake_mcp
@@ -96,11 +100,69 @@ describe("adapters.codecompanion (extension: tool + editor_context translation)"
   end)
 
   after_each(function()
+    vim.ui.select = select
     client._reset_registry()
     package.loaded["codecompanion.mcp"] = nil
     package.loaded["codecompanion.config"] = nil
     package.loaded["mcp-client.adapters.codecompanion"] = nil
   end)
+
+  it(
+    "keeps colliding aliases separate and publishes structured output, images, and active group instructions",
+    function()
+      native.register({ name = "a_b", tools = {
+        c = function()
+          return "first"
+        end,
+      } })
+      native.register({
+        name = "a",
+        instructions = "Use the full path.",
+        tools = {
+          b_c = function()
+            return {
+              content = {
+                { type = "text", text = "second" },
+                { type = "image", mimeType = "image/png", data = "AQID" },
+              },
+              structuredContent = { count = 1 },
+            }
+          end,
+        },
+      })
+      require("mcp-client.adapters.codecompanion").setup({})
+      local configs, groups = fake_mcp.get_registered_tools()
+      assert.are.equal(2, vim.tbl_count(configs))
+      local expected, actual, appended
+      for _, group in pairs(groups) do
+        if group.system_prompt then
+          assert.matches("Use the full path.", group.system_prompt, 1, true)
+          expected = group.tools[1]
+        end
+      end
+      local tool = assert(configs[expected]).callback()
+      tool.cmds[1]({}, {}, {
+        output_cb = function(output)
+          assert.are.equal("success", output.status)
+          tool.output.success(tool, { output.data }, {
+            tools = {
+              chat = {
+                adapter = { opts = { vision = true } },
+                add_tool_output = function(_, _, opts)
+                  actual = opts.content
+                end,
+                add_image_message = function(_, image)
+                  appended = image
+                end,
+              },
+            },
+          })
+        end,
+      })
+      assert.are.equal('second\n\n[MCP image image/png]\n\n{"count":1}', actual)
+      assert.are.equal("AQID", appended.base64)
+    end
+  )
 
   it("has zero direct server or transport knowledge: does not require transport/* modules", function()
     local codecompanion_adapter = require("mcp-client.adapters.codecompanion")

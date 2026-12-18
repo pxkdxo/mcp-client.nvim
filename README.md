@@ -115,6 +115,55 @@ understands:
 | `discover_timeout` | number   | Optional. stdio only: milliseconds to wait for a reply to the modern discovery probe before treating the server as legacy (default 3000). |
 | `reconnect`        | table    | Optional. Backoff tuning: `initial_delay`, `max_delay`, `growth_factor`, `max_attempts`. |
 | `auth`             | table    | Optional. `token_store` for your own store, `client_id` for a pre-registered OAuth client or metadata document URL, and `scope` for default OAuth scopes. |
+| `tool_policy`      | table    | Optional. Tool filters and approval rules; see [Tool access](#tool-access). |
+
+### Importing JSON configuration
+
+Run `:MCPImport /path/to/mcp.json` to preview a file with a top-level
+`mcpServers` or VS Code `servers` object. Press `<Enter>` to add the reviewed
+servers for this session, or `q` to cancel. Existing names are skipped and
+credential values in environment variables and headers are hidden in the preview.
+
+To load an explicit, trusted file on every launch:
+
+```lua
+local mcp = require("mcp-client")
+mcp.setup({ servers = assert(mcp.load_servers("~/.config/mcp/servers.json")) })
+```
+
+The loader accepts JSON with literal stdio `command`, `args`, `env`, and `cwd`,
+or HTTP `url` and `headers`. It accepts `disabled` and standard transport
+`type` values. Relative working directories are resolved against Neovim's
+working directory when the file is read. JSON comments, placeholders, and
+unsupported per-server settings are reported as errors.
+
+### Tool access
+
+Avante, CodeCompanion, and `:MCP` ask before calling a tool by default. Set
+`tool_policy` in `setup()` for defaults, or on a remote or native server to
+override them:
+
+```lua
+tool_policy = {
+  enabled = true,
+  allow = { "read_*", "search_?" },
+  deny = { "read_secrets" },
+  approval = "ask",
+  tools = {
+    read_document = "allow",
+    read_private = "deny",
+  },
+},
+```
+
+Filters match original tool names; `*` matches any number of characters and
+`?` matches one. A deny filter takes precedence over an allow filter. Approval
+rules accept `"ask"`, `"allow"`, `"deny"`, or a function that receives
+`{ server, tool, arguments, source }` and returns a decision with an optional
+reason. Returning `nil` leaves the decision to the other rules. A Lua denial
+takes precedence over a saved approval. The low-level `client:request()` API
+sends raw RPCs for Lua callers; use the adapters or `:MCP` for interactive
+approval.
 
 ### Protocol support
 
@@ -356,16 +405,30 @@ In CodeCompanion chat, use `/mcp_resources` to choose a resource and add its
 text to the draft. Avante publishes remote slash commands as soon as discovery
 finishes.
 
+The adapters preserve text, structured content, resource links, and tool errors.
+CodeCompanion attaches images when the chat adapter supports vision. Avante
+shows a text placeholder for media and translates nested objects and arrays into
+its tool parameter format. Server usage instructions accompany the published
+tools in Avante and the selected MCP tool group in CodeCompanion. Tool aliases
+that exceed provider name limits or collide may receive a different name.
+
 ---
 
 ## Commands
 
 | Command                  | Action |
 | ------------------------ | ------ |
+| `:MCP`                   | Inspect servers and tools, change availability and approvals, and test calls. |
+| `:MCPImport <file>`      | Review and import servers from an explicit JSON file for the session. |
 | `:MCPStatus`             | Show each server's connection state, transport, protocol era and version, server identity, stdio pid and last stderr line, and auth status. |
 | `:MCPReconnect [server]` | Reconnect one configured server, or all of them. |
 | `:MCPAuth [server]`      | Run the OAuth flow for a server (see [Authenticating a server](#authenticating-a-server)). |
 | `:MCPLogout <server>`    | Delete a server's stored token and disconnect it. |
+
+In `:MCP`, use `t` to toggle the server or tool under the cursor, `a` to set
+a tool's approval, `<Enter>` to test it with JSON arguments, `r` to refresh,
+and `q` to close. Overrides are saved under `stdpath("state")/mcp-client/policy`.
+They do not change Lua configuration or re-enable tools excluded by its filters.
 
 ---
 

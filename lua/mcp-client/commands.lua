@@ -35,6 +35,7 @@ local function mcp_client()
 end
 
 local M = {}
+local policy = require("mcp-client.policy")
 
 --- Names with an authenticate() call currently in flight (dcr.run_flow
 --- dispatched, no terminal callback fired yet). Guards against two
@@ -58,6 +59,10 @@ local reconnecting = {}
 --- its retained `connect_config`. `on_done(err)` reports the new connection,
 --- or that a reconnect of this server is already in progress.
 local function reconnect_server(name, on_done)
+  local tool_policy = config()._tool_policy(name)
+  if not policy.enabled(tool_policy) then
+    return on_done("server is disabled")
+  end
   if reconnecting[name] and reconnecting[name]() then
     return on_done("a reconnect is already in progress")
   end
@@ -66,6 +71,7 @@ local function reconnect_server(name, on_done)
   teardown(name)
   mcp_client().connect(config()._connect_config(name), {
     config_key = name,
+    tool_policy = tool_policy,
     is_current = is_current,
     on_connect = function(_, err)
       if reconnecting[name] == is_current then
@@ -76,6 +82,25 @@ local function reconnect_server(name, on_done)
       end
     end,
   })
+end
+
+function M.set_enabled(name, enabled)
+  local tool_policy = config()._tool_policy(name)
+  if enabled and tool_policy.rules.enabled == false then
+    return nil, "server is disabled in Lua configuration"
+  end
+  local saved, err = policy.write(tool_policy, "server", nil, enabled and "enabled" or "disabled")
+  if not saved then
+    return nil, err
+  end
+  if enabled then
+    M.reconnect(name)
+  else
+    config()._invalidate_connection(name)
+    teardown(name)
+  end
+  policy.changed()
+  return true
 end
 
 --- The actual OAuth-flow-triggering + reconnect action, given a resolved
@@ -376,7 +401,9 @@ function M.status_lines()
     local record = state.servers[name]
     local where = record.url or ("stdio: " .. record.command)
     local live = live_remote(name)
-    if live == nil then
+    if not record.enabled then
+      table.insert(lines, string.format("%s: disabled", name))
+    elseif live == nil then
       table.insert(lines, string.format("%s: not connected (%s)", name, where))
     else
       table.insert(
@@ -403,7 +430,7 @@ function M.status_lines()
         table.insert(lines, "  stderr: " .. stderr[#stderr])
       end
     end
-    if record.token_store then
+    if record.enabled and record.token_store then
       table.insert(lines, "  " .. auth_line(name, record.token_store))
     end
   end
@@ -443,6 +470,12 @@ function M.register()
     nargs = 0,
     desc = "Show the connection, protocol, and auth status of every MCP server",
   })
+  vim.api.nvim_create_user_command("MCP", function()
+    require("mcp-client.ui").open()
+  end, { desc = "Manage MCP servers and tools" })
+  vim.api.nvim_create_user_command("MCPImport", function(cmd_opts)
+    require("mcp-client.import").preview(cmd_opts.fargs[1])
+  end, { nargs = 1, complete = "file", desc = "Review and import MCP servers from a JSON file" })
 end
 
 --- Clear the authenticate and reconnect in-flight guards. Test-only -- lets
