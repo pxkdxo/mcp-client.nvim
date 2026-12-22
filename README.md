@@ -52,15 +52,15 @@ as you expand each server.
 
 | Key | Action |
 | --- | --- |
+| `<Space>` | Expand or collapse the selected server, including from one of its tool rows. |
+| `<Enter>` | Test the selected tool with JSON arguments. |
 | `t` | Toggle the server or tool under the cursor. |
 | `a` | Set a tool's approval rule. |
-| `<Enter>` | Expand or collapse a server, or test a tool with JSON arguments. |
-| `<Space>` | Expand or collapse the selected server, including from one of its tool rows. |
+| `r` | Reconnect the selected configured server. |
+| `R` | Refresh all tool lists. |
 | `s` | Return to the server and tool list. |
 | `l` | Open Logs for the selected server or tool's server. |
 | `o` | Open Results for the most recent test call. |
-| `r` | Refresh all tool lists. |
-| `R` | Reconnect the selected configured server. |
 
 ### Commands
 

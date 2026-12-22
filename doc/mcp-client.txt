@@ -313,12 +313,12 @@ limits or avoid collisions.
 
                                                                        *:MCP*
 :MCP
-    Open the floating dashboard. Servers start collapsed; press <Enter> to
-    expand or collapse a server and <Space> to do the same from a tool row.
-    On a tool row, <Enter> tests the tool with JSON arguments. Press `t` to
-    toggle availability or `a` to set a tool's approval. Servers shows live
-    call progress, including calls through the chat adapters. Press `R` to
-    reconnect a configured server or `r` to refresh all tool lists.
+    Open the floating dashboard. Servers start collapsed; press <Space>
+    on a server or tool row to expand or collapse its tools. Press <Enter>
+    on a tool to test it with JSON arguments, `t` to toggle availability, or
+    `a` to set a tool's approval. Servers shows live call progress, including
+    calls through the chat adapters. Press `r` to reconnect a configured
+    server or `R` to refresh all tool lists.
 
     Press `l` over a server or tool to open Logs for that server: connection
     and auth events, server log messages, and stdio stderr. Use `o` for the

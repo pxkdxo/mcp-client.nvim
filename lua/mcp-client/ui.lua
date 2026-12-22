@@ -16,6 +16,15 @@ local tabs = {
   { name = "Logs", key = "l" },
   { name = "Results", key = "o" },
 }
+local toolbar = {
+  "  Expand (<Space>)  Test (<Enter>)  Toggle (t)",
+  "  Approval (a)      Reconnect (r)   Refresh (R)",
+}
+
+local function highlight_tabs()
+  vim.api.nvim_set_hl(0, "MCPClientTab", { default = true, link = "CursorLine" })
+  vim.api.nvim_set_hl(0, "MCPClientTabActive", { default = true, link = "Visual" })
+end
 
 local function line(text)
   return tostring(text):gsub("%c", " ")
@@ -60,12 +69,8 @@ function M.open()
   local tab, rendered_tab = servers_tab, nil
   local warning, output, server_selection
   local function render_servers(selected)
-    local lines = {
-      "  <Enter> Expand / Test    <Space> Expand / Collapse",
-      "  t Enable / Disable    a Approval    R Reconnect    r Refresh all",
-      "",
-    }
-    local highlights = { "Comment", "Comment" }
+    local lines = { toolbar[1], toolbar[2], "" }
+    local highlights = {}
     if warning then
       lines[3] = "  " .. line(warning)
       highlights[3] = "DiagnosticWarn"
@@ -199,12 +204,12 @@ function M.open()
     end
 
     if switching then
-      local bar = {}
+      local bar = { "%#NormalFloat# " }
       for index, entry in ipairs(tabs) do
-        local group = index == tab and "TabLineSel" or "TabLine"
-        bar[index] = string.format("%%#%s# %s %s ", group, entry.key, entry.name)
+        local group = index == tab and "MCPClientTabActive" or "MCPClientTab"
+        bar[#bar + 1] = string.format("%%#%s# %s (%s) %%#NormalFloat# ", group, entry.name, entry.key)
       end
-      vim.wo[win].winbar = table.concat(bar) .. "%#TabLineFill#%="
+      vim.wo[win].winbar = table.concat(bar)
       if tab ~= servers_tab then
         cursor = { 1, 0 }
       end
@@ -214,6 +219,19 @@ function M.open()
     vim.api.nvim_buf_clear_namespace(buf, namespace, 0, -1)
     for row, group in pairs(highlights) do
       vim.api.nvim_buf_set_extmark(buf, namespace, row - 1, 0, { end_col = #lines[row], hl_group = group })
+    end
+    if tab == servers_tab then
+      for row, text in ipairs(toolbar) do
+        for start_col, end_col in text:gmatch("()%b()()") do
+          vim.api.nvim_buf_set_extmark(
+            buf,
+            namespace,
+            row - 1,
+            start_col - 1,
+            { end_col = end_col - 1, hl_group = "Special" }
+          )
+        end
+      end
     end
 
     cursor[1] = math.min(cursor[1], #lines)
@@ -340,7 +358,7 @@ function M.open()
     end
   end
 
-  map("r", function()
+  map("R", function()
     warning = nil
     refresh(true)
   end)
@@ -381,7 +399,7 @@ function M.open()
     end)
   )
   map(
-    "R",
+    "r",
     selection(function(server)
       if not server.config_key then
         return warn("Native servers run in Neovim and do not reconnect")
@@ -456,6 +474,8 @@ function M.open()
   )
 
   local group = vim.api.nvim_create_augroup("MCPClientView", { clear = true })
+  highlight_tabs()
+  vim.api.nvim_create_autocmd("ColorScheme", { group = group, callback = highlight_tabs })
   vim.api.nvim_create_autocmd("User", {
     group = group,
     pattern = "MCPActivity",
