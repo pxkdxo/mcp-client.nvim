@@ -187,7 +187,7 @@ function M.preview(path)
   local config = require("mcp-client.config")
   local names = vim.tbl_keys(entries)
   table.sort(names)
-  local lines = { "MCP import  |  <Enter> import for this session  q cancel", vim.json.encode(path), "" }
+  local lines = { "<Enter> Import for this session", vim.json.encode(path), "" }
   local imports = {}
   for _, name in ipairs(names) do
     if config._has_server(name) then
@@ -222,20 +222,13 @@ function M.preview(path)
     lines[#lines + 1] = "No new servers to import."
   end
 
-  local buf = vim.api.nvim_create_buf(false, true)
-  vim.bo[buf].bufhidden = "wipe"
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-  vim.bo[buf].modifiable = false
-  vim.cmd.sbuffer(buf)
-  vim.keymap.set("n", "q", function()
-    vim.api.nvim_buf_delete(buf, {})
-  end, { buffer = buf })
+  local buf, win = require("mcp-client.float").open("MCP Import", lines)
   vim.keymap.set("n", "<CR>", function()
     local count, import_err = config._import_servers(imports)
     if not count then
       return vim.notify("mcp-client: " .. import_err, vim.log.levels.WARN)
     end
-    vim.api.nvim_buf_delete(buf, {})
+    vim.api.nvim_win_close(win, true)
     vim.notify(string.format("mcp-client: imported %d server(s) for this session", count))
   end, { buffer = buf })
 end

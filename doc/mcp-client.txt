@@ -89,6 +89,9 @@ Server config fields:
   cwd               Working directory for the stdio server.
   name              Defaults to the map key.
   headers           Extra headers sent with every HTTP request.
+  log_level         Level to request from servers that advertise logging:
+                    `debug`, `info`, `notice`, `warning`, `error`, `critical`,
+                    `alert`, or `emergency`.
   handlers          Per-server |mcp-client-handlers|, overriding the
                     setup-wide ones key by key.
   timeout           Milliseconds allowed per connection step (10000).
@@ -102,9 +105,57 @@ Server config fields:
   auth              `token_store` for your own store, `client_id` for a
                     pre-registered OAuth client or metadata document URL, and
                     `scope` for default OAuth scopes (|mcp-client-auth|).
+  tool_policy       Filters and approval rules (|mcp-client-tool-access|).
 
 A stdio server that exits unexpectedly fails its pending requests with its
 last stderr lines and is restarted within the `reconnect` limits.
+
+Importing configuration                                  *mcp-client-import*
+
+Use |:MCPImport| to review servers before adding them for the current session.
+Already configured names are skipped. The preview hides environment and
+header values, shows argument substitutions as placeholders, and imports the
+values resolved when it opened.
+
+To load a trusted file at startup: >lua
+    local mcp = require("mcp-client")
+    mcp.setup({ servers = assert(mcp.load_servers("~/.config/mcp/servers.json")) })
+<
+The file must have a top-level `mcpServers` or VS Code `servers` object.
+Entries accept `command`, `args`, `env`, and `cwd` for stdio or `url` and
+`headers` for HTTP, plus `disabled` and standard transport `type` values.
+Reference environment variables with `${NAME}` or `${env:NAME}`. Path
+variables are `${cwd}`, `${workspaceFolder}`, `${workspaceFolderBasename}`,
+`${userHome}`, and `${pathSeparator}` (also `${/}`). The workspace is the
+directory containing the JSON file, or the parent of its `.vscode`, `.cursor`,
+or `.mcphub` directory. Relative `cwd` paths use Neovim's working directory.
+Unset variables, command substitutions, JSON comments, and unsupported server
+settings produce errors.
+
+Tool access                                         *mcp-client-tool-access*
+
+Avante, CodeCompanion, and |:MCP| ask for approval before calling tools by
+default. Set `tool_policy` in `setup()` for defaults, or in a remote or
+native server's config to override them. For example: >lua
+    tool_policy = {
+      enabled = true,
+      allow = { "read_*", "search_?" },
+      deny = { "read_secrets" },
+      approval = "ask",
+      tools = {
+        read_document = "allow",
+        read_private = "deny",
+      },
+    }
+<
+Filters match original tool names; `*` matches any number of characters and
+`?` matches one. Deny filters take precedence over allow filters. Approval
+rules accept `"ask"`, `"allow"`, `"deny"`, or a function that receives
+`{ server, tool, arguments, source }` and returns a decision and an optional
+reason. Returning `nil` leaves the decision to other rules. A Lua denial
+takes precedence over saved approval. Overrides made in |:MCP| are saved
+under `stdpath("state")/mcp-client/policy`. The low-level `client:request()`
+API sends raw RPCs; calls through the adapters and |:MCP| apply the policy.
 
 ==============================================================================
 4. Protocol support                                      *mcp-client-protocol*
@@ -179,12 +230,15 @@ listings. >lua
     }
 <
 Native functions run in your Neovim process with full privilege. A model can
-invoke a native tool, but the tool's code is yours.
+invoke a native tool, but the tool's code is yours. Register only code you
+trust to access the editor, filesystem, shell, and network.
 
 Use `{ async = true, handler = function(params, done, ctx) ... end }` in the
 `tools`, `resources`, or `prompts` table for deferred work. Finish with
-`done(nil, result)` or `done(err)`. Native requests respect `request_timeout`.
-Use `ctx.progress(value, total, message)` for progress and `ctx.log(level,
+`done(nil, result)` or `done(err)`. Only the first completion is accepted;
+late results after disconnect, cancellation, or `request_timeout` are dropped.
+Use `ctx.is_finished()` to check whether the request has finished,
+`ctx.progress(value, total, message)` for progress, and `ctx.log(level,
 message)` for diagnostics.
 
 The `resource_templates` table maps URI templates to entries with `name`,
@@ -204,6 +258,20 @@ Set `headers.Authorization` to supply a bearer token directly. For OAuth,
 macOS keychain when available, else a 0600 JSON file under
 `$XDG_DATA_HOME/mcp-client/`. Expired tokens are refreshed automatically.
 Use |:MCPAuth| to sign in and |:MCPLogout| to remove a stored token.
+Existing name-only entries are reused when their recorded resource matches
+the endpoint; sign in again if an older entry has no matching resource.
+
+Set `auth.token_store` to use your own store. For example: >lua
+    local TokenStore = require("mcp-client.auth.token_store")
+    require("mcp-client").setup({
+      servers = {
+        remote = {
+          url = "https://your-server.example.com/mcp",
+          auth = { token_store = TokenStore.new({ key = "remote" }) },
+        },
+      },
+    })
+<
 
 ==============================================================================
 8. Adapters                                              *mcp-client-adapters*
@@ -224,31 +292,46 @@ CodeCompanion: >lua
     })
 <
 Refresh the adapters from the autocmd in |mcp-client-events| to keep their
-tool and prompt lists current.
+tool and prompt lists current. Avante's refresh updates its live slash-command
+list; supplying commands through Avante's `slash_commands` setup option only
+sets the initial list. The adapters read live clients when resolving tools.
 
 Use `/mcp_resources` in CodeCompanion or `/mcp:resources` in Avante to attach
 resource text. The picker collects variables before reading a template.
+Remote templates support scalar URI expressions, including query parameters.
+Synchronous native resources can also supply CodeCompanion editor context.
+
+Both adapters preserve text, structured content, resource links, and tool
+errors. CodeCompanion includes images when the chat adapter supports vision.
+Avante uses placeholders for media and maps nested objects and arrays to its
+tool parameter format. The adapters include server instructions alongside the
+tools. Tool aliases may differ from the original names to meet provider name
+limits or avoid collisions.
 
 ==============================================================================
 9. Commands                                              *mcp-client-commands*
 
                                                                        *:MCP*
 :MCP
-    Inspect servers and tools, change approvals, and test tool calls. The
-    view shows active call progress. Press `l` over a server or tool to
-    show recent logs for that server, including stdio stderr.
+    Open the floating dashboard for servers and tools. Use `t` to toggle
+    availability, `a` to set a tool's approval, and <Enter> to test it with
+    JSON arguments. Results and progress appear in the dashboard, including
+    progress from calls made through the chat adapters. Press `l` over a
+    server or tool to show recent logs for that server, including connection
+    and auth events, server log messages, and stdio stderr. Press `r` to
+    refresh, or `q` or <Esc> to close.
 
                                                                  *:MCPImport*
 :MCPImport {file}
-    Review JSON with a top-level `mcpServers` or `servers` object. Press
-    <Enter> to import for the session. Values support `${NAME}` and
-    `${env:NAME}` plus path variables such as `${cwd}` and `${workspaceFolder}`.
+    Open a floating preview of MCP servers in a JSON file. Press <Enter>
+    to import for the session, or `q` or <Esc> to cancel. See
+    |mcp-client-import| for the file format.
 
                                                                   *:MCPStatus*
 :MCPStatus
-    Show each server's connection state, transport, protocol era and
-    version, server identity, stdio process id and last stderr line, and
-    auth status, then the native servers.
+    Open a floating report showing each server's connection state, transport,
+    protocol era and version, server identity, stdio process id and last
+    stderr line, and auth status, then the native servers.
 
                                                                *:MCPReconnect*
 :MCPReconnect [server]
@@ -256,9 +339,11 @@ resource text. The picker collects variables before reading a template.
 
                                                                     *:MCPAuth*
 :MCPAuth [server]
-    Run the OAuth flow (dynamic client registration with PKCE) for a server,
-    save the token, and reconnect it. Without an argument, authenticates the
-    one server that needs it, or lists the candidates when several do.
+    Run the OAuth flow with PKCE, save the token, and reconnect the server.
+    The client discovers the authorization server, registers a client if
+    `auth.client_id` is unset, and opens a browser to sign in. Without an
+    argument, authenticate the one server that needs it or list the candidates
+    when several do. Naming a server starts sign-in even if its token is valid.
 
                                                                   *:MCPLogout*
 :MCPLogout {server}
@@ -316,14 +401,21 @@ status from redacted fields only, and the registered native servers.
 `require("mcp-client.commands").authenticate({name})`
     The action behind |:MCPAuth|, for scripts.
 
+`require("mcp-client.auth.dcr").run_flow({opts}, {callback})`
+    Run interactive OAuth independently of `setup()`. Pass `server_url`
+    and optional `client_id` and `scope`; {callback} receives `(token, err)`.
+    Save the token to a `require("mcp-client.auth.token_store").new()` store
+    with the same key and server URL used by your server configuration.
+
 Client object fields: `id`, `name`, `config` (credentials redacted),
 `transport` ("stdio", "streamable_http", "legacy_sse", or "native"), and for
 remote servers `era` ("modern" or "legacy"), `protocol_version`,
 `server_info`, `server_capabilities`, `instructions`, and `pid` (stdio).
 
-Client object methods: `request(rpc, callback)`, `notify(rpc)`,
+Client object methods: `request(rpc, callback, opts?)`, `notify(rpc)`,
 `is_stopped()`, `state()` ("connected", "reconnecting", or "disconnected"),
 `stderr()` (stdio), and `disconnect()`. `request` applies the protocol era
-for you, so callers send plain JSON-RPC.
+for you, so callers send plain JSON-RPC. Pass `opts.on_progress` to receive
+`{ progress, total?, message? }` updates before the result.
 
  vim:tw=78:ts=8:sw=4:sts=4:et:ft=help:norl:

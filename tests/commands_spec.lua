@@ -754,7 +754,7 @@ describe("commands (MCPAuth target resolution + completion)", function()
         stderr_lines = { "starting", "ready" },
       })
 
-      assert.are.same({
+      local expected = {
         "remote: not connected (http://localhost:1/remote)",
         "  auth: no stored token -- run :MCPAuth remote",
         "tool: connected over stdio, legacy protocol 2025-06-18 (stdio: my-server)",
@@ -762,7 +762,20 @@ describe("commands (MCPAuth target resolution + completion)", function()
         "  pid: 4242",
         "  stderr: ready",
         "inproc: native (in-process)",
-      }, commands.status_lines())
+      }
+      assert.are.same(expected, commands.status_lines())
+
+      commands.register()
+      local editor = vim.api.nvim_get_current_win()
+      vim.cmd.MCPStatus()
+      local win = vim.api.nvim_get_current_win()
+      assert.are.equal("editor", vim.api.nvim_win_get_config(win).relative)
+      assert.are.same(expected, vim.api.nvim_buf_get_lines(0, 0, -1, false))
+
+      vim.cmd.MCPStatus()
+      assert.is_false(vim.api.nvim_win_is_valid(win))
+      vim.fn.maparg("q", "n", false, true).callback()
+      assert.are.equal(editor, vim.api.nvim_get_current_win())
     end)
   end)
 end)

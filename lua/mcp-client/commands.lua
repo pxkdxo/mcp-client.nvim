@@ -37,6 +37,8 @@ end
 local M = {}
 local policy = require("mcp-client.policy")
 local activity = require("mcp-client.activity")
+local float = require("mcp-client.float")
+local status_buf, status_win
 
 --- Names with an authenticate() call currently in flight (dcr.run_flow
 --- dispatched, no terminal callback fired yet). Guards against two
@@ -88,7 +90,7 @@ local function reconnect_server(name, on_done)
   })
 end
 
-function M.set_enabled(name, enabled)
+function M.set_enabled(name, enabled, on_reconnect)
   local tool_policy = config()._tool_policy(name)
   if enabled and tool_policy.rules.enabled == false then
     return nil, "server is disabled in Lua configuration"
@@ -98,7 +100,11 @@ function M.set_enabled(name, enabled)
     return nil, err
   end
   if enabled then
-    M.reconnect(name)
+    if on_reconnect then
+      reconnect_server(name, on_reconnect)
+    else
+      M.reconnect(name)
+    end
   else
     config()._invalidate_connection(name)
     teardown(name)
@@ -472,7 +478,11 @@ function M.register()
     desc = "Delete a configured MCP server's stored token and disconnect it",
   })
   vim.api.nvim_create_user_command("MCPStatus", function()
-    vim.api.nvim_echo({ { table.concat(M.status_lines(), "\n") } }, false, {})
+    local lines = vim.split(table.concat(M.status_lines(), "\n"), "\n", { plain = true })
+    if status_win and vim.api.nvim_win_is_valid(status_win) and vim.api.nvim_win_get_buf(status_win) == status_buf then
+      vim.api.nvim_win_close(status_win, true)
+    end
+    status_buf, status_win = float.open("MCP Status", lines)
   end, {
     nargs = 0,
     desc = "Show the connection, protocol, and auth status of every MCP server",

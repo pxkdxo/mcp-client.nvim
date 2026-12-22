@@ -14,6 +14,7 @@ describe("JSON server import", function()
     vim.cmd.MCPImport(vim.fn.fnameescape(path))
     local buf = vim.api.nvim_get_current_buf()
     assert.are_not.equal(original_buf, buf)
+    assert.are.equal("editor", vim.api.nvim_win_get_config(0).relative)
     return table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
   end
 
@@ -94,12 +95,14 @@ describe("JSON server import", function()
     assert.matches('["mcp","--stdio","${env:MCP_IMPORT_TEST_TOKEN}"]', text, 1, true)
     assert.is_nil(text:find("preview-secret", 1, true))
     press("q")
+    assert.are.equal(original_buf, vim.api.nvim_get_current_buf())
     assert.are.equal(1, #calls)
 
     preview()
     write({ mcpServers = { new = { command = "changed-after-review" } } })
     vim.env.MCP_IMPORT_TEST_TOKEN = "changed-after-review"
     press("<CR>")
+    assert.are.equal(original_buf, vim.api.nvim_get_current_buf())
     assert.are.equal(2, #calls)
     assert.are.equal("mcp", calls[2].command)
     assert.are.same({ "--stdio", "preview-secret" }, calls[2].args)
