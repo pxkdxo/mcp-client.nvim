@@ -10,7 +10,7 @@ resources, and prompts in [Avante][avante] or [CodeCompanion][codecompanion].
 [Installation](#installation) · [Usage](#usage) · [Configuration](#configuration) ·
 [Integrations](#integrations) · [Help](doc/mcp-client.txt)
 
-![The mcp-client.nvim dashboard with a server expanded](assets/dashboard-tools.png)
+![The mcp-client.nvim dashboard with a server expanded](assets/dashboard-preview.png)
 
 ## Features
 
