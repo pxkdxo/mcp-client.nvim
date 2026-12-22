@@ -125,6 +125,7 @@ describe("MCP tool permissions", function()
       end
       error("read_file is not listed")
     end
+    vim.fn.maparg("<CR>", "n", false, true).callback()
     select_tool()
     vim.fn.maparg("<CR>", "n", false, true).callback()
     assert.are.equal(1, calls)
@@ -132,12 +133,19 @@ describe("MCP tool permissions", function()
       return content():find("1/2  reading document", 1, true) ~= nil
     end))
     vim.fn.maparg("l", "n", false, true).callback()
+    assert.matches("Logs: ui_server", content(), 1, true)
     assert.matches("opening document", content(), 1, true)
+    assert.is_nil(content():find("approval:", 1, true))
     complete()
+    assert.matches("Logs: ui_server", content(), 1, true)
+    assert.is_nil(content():find("read: document.txt", 1, true))
+    vim.fn.maparg("<Tab>", "n", false, true).callback()
     assert.matches("read: document.txt", content(), 1, true)
-    assert.is_nil(content():find("1/2  reading document", 1, true))
+    assert.is_nil(content():find("opening document", 1, true))
 
-    select_tool()
+    vim.fn.maparg("s", "n", false, true).callback()
+    assert.matches("read_file.+approval:", vim.api.nvim_get_current_line())
+    assert.is_nil(content():find("1/2  reading document", 1, true))
     vim.fn.maparg("t", "n", false, true).callback()
     assert.are.equal(0, #avante.custom_tools())
     vim.fn.maparg("<Esc>", "n", false, true).callback()
@@ -178,10 +186,86 @@ describe("MCP tool permissions", function()
     assert.is_false(config.state().servers.stdio.enabled)
     assert.are.equal(0, #client.get_clients({ config_key = "stdio" }))
 
-    assert(commands.set_enabled("stdio", true))
+    vim.cmd.MCP()
+    vim.fn.maparg("t", "n", false, true).callback()
+    assert.matches("stdio  [connecting]", vim.api.nvim_get_current_line(), 1, true)
     assert.is_true(vim.wait(5000, function()
-      return #client.get_clients({ config_key = "stdio" }) == 1
+      return vim.api.nvim_get_current_line():find("[connected/stdio]", 1, true) ~= nil
     end))
     assert.is_true(config.state().servers.stdio.enabled)
+
+    local enabled = client.get_clients({ config_key = "stdio" })[1]
+    vim.fn.maparg("R", "n", false, true).callback()
+    assert.is_true(enabled:is_stopped())
+    assert.is_true(vim.wait(5000, function()
+      return vim.api.nvim_get_current_line():find("[connected/stdio]", 1, true) ~= nil
+    end))
+    vim.cmd.close()
+  end)
+
+  it("lists tools on expansion and keeps the selected server when folding from a tool", function()
+    require("mcp-client").setup()
+    local function server(name)
+      local live = require("mcp-client.native").register({ name = name })
+      local replies = {}
+      function live:request(message, reply)
+        assert.are.equal("tools/list", message.method)
+        replies[#replies + 1] = reply
+      end
+      return live, replies
+    end
+
+    local _, first = server("first")
+    local second, other = server("other")
+    vim.cmd.MCP()
+    local function content()
+      return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+    end
+
+    local first_row = vim.api.nvim_win_get_cursor(0)[1]
+    local press_enter = vim.fn.maparg("<CR>", "n", false, true).callback
+    local press_space = vim.fn.maparg("<Space>", "n", false, true).callback
+    assert.are.equal(0, #first)
+    assert.are.equal(0, #other)
+
+    press_enter()
+    assert.matches("Listing tools...", content(), 1, true)
+    assert.are.equal(0, #other)
+    local failure = "server returned status 500: Error handling POST request"
+    first[1](failure)
+    assert.matches("Could not list tools: " .. failure, content(), 1, true)
+
+    vim.cmd.normal({ "G", bang = true })
+    press_enter()
+    other[1](nil, { tools = {} })
+    assert.matches("No tools reported.", content(), 1, true)
+
+    vim.api.nvim_exec_autocmds("User", {
+      pattern = "MCPNotify",
+      data = { client_id = second.id, method = "notifications/tools/list_changed" },
+    })
+    assert.is_true(vim.wait(500, function()
+      return #other == 2
+    end))
+    assert.are.equal(1, #first)
+
+    vim.api.nvim_win_set_cursor(0, { first_row, 0 })
+    press_enter()
+    press_enter()
+    assert.are.equal(2, #first)
+    press_enter()
+    first[2](nil, { tools = { { name = "read" } } })
+    assert.is_nil(content():find("read  [enabled", 1, true))
+    assert.matches("(1 tool)", vim.api.nvim_get_current_line(), 1, true)
+
+    press_enter()
+    assert.are.equal(2, #first)
+    assert.matches("read  [enabled, approval: default]", content(), 1, true)
+    assert.is_nil(content():find(failure, 1, true))
+    vim.cmd.normal({ "j", bang = true })
+    press_space()
+    assert.are.equal(first_row, vim.api.nvim_win_get_cursor(0)[1])
+    assert.is_nil(content():find("read  [enabled", 1, true))
+    vim.cmd.close()
   end)
 end)

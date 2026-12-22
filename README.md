@@ -46,16 +46,21 @@ manager, install the plugin and pass the same `opts` table to
 ## Usage
 
 Run `:MCP` to open the dashboard. Navigate with `j` and `k`; press `q` or
-`Esc` to return to the editor. Approvals, tool results, and live progress are
-available from the dashboard.
+`Esc` to return to the editor. Use `Tab` and `Shift-Tab` to cycle between
+Servers, Logs, and Results. The server list starts collapsed and loads tools
+as you expand each server.
 
 | Key | Action |
 | --- | --- |
 | `t` | Toggle the server or tool under the cursor. |
 | `a` | Set a tool's approval rule. |
-| `<Enter>` | Test a tool with JSON arguments. |
-| `l` | Show or hide recent logs for a server. |
-| `r` | Refresh the server and tool list. |
+| `<Enter>` | Expand or collapse a server, or test a tool with JSON arguments. |
+| `<Space>` | Expand or collapse the selected server, including from one of its tool rows. |
+| `s` | Return to the server and tool list. |
+| `l` | Open Logs for the selected server or tool's server. |
+| `o` | Open Results for the most recent test call. |
+| `r` | Refresh all tool lists. |
+| `R` | Reconnect the selected configured server. |
 
 ### Commands
 
@@ -136,7 +141,7 @@ or list changes, see `:help mcp-client-events`.
 
 - `:checkhealth mcp-client` checks dependencies, connections, and auth.
 - `:MCPStatus` shows the negotiated protocol and the last stderr line from stdio.
-- Press `l` over a server in `:MCP` to read recent logs.
+- Press `l` over a server in `:MCP` to open its Logs tab.
 
 See `:help mcp-client.txt` for the full [help reference](doc/mcp-client.txt).
 

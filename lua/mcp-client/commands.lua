@@ -58,15 +58,19 @@ end
 --- cannot each register a client.
 local reconnecting = {}
 
+function M.is_reconnecting(name)
+  return reconnecting[name] ~= nil and reconnecting[name]()
+end
+
 --- Replace a configured server's live connection with a fresh one made from
 --- its retained `connect_config`. `on_done(err)` reports the new connection,
 --- or that a reconnect of this server is already in progress.
-local function reconnect_server(name, on_done)
+function M.reconnect_server(name, on_done)
   local tool_policy = config()._tool_policy(name)
   if not policy.enabled(tool_policy) then
     return on_done("server is disabled")
   end
-  if reconnecting[name] and reconnecting[name]() then
+  if M.is_reconnecting(name) then
     return on_done("a reconnect is already in progress")
   end
   local is_current = config()._begin_connection(name)
@@ -101,7 +105,7 @@ function M.set_enabled(name, enabled, on_reconnect)
   end
   if enabled then
     if on_reconnect then
-      reconnect_server(name, on_reconnect)
+      M.reconnect_server(name, on_reconnect)
     else
       M.reconnect(name)
     end
@@ -185,7 +189,7 @@ function M.authenticate(name)
 
       config()._invalidate_connection(name)
       activity.log(config()._tool_policy(name), "info", "authentication completed")
-      reconnect_server(name, function(connect_err)
+      M.reconnect_server(name, function(connect_err)
         in_flight[name] = nil
         if connect_err then
           vim.notify(
@@ -347,7 +351,7 @@ function M.reconnect(name)
     end
   end
   for _, target in ipairs(names) do
-    reconnect_server(target, function(err)
+    M.reconnect_server(target, function(err)
       if err then
         vim.notify(string.format("mcp-client: reconnecting %q failed: %s", target, err), vim.log.levels.WARN)
       else

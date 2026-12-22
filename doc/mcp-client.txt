@@ -313,13 +313,17 @@ limits or avoid collisions.
 
                                                                        *:MCP*
 :MCP
-    Open the floating dashboard for servers and tools. Use `t` to toggle
-    availability, `a` to set a tool's approval, and <Enter> to test it with
-    JSON arguments. Results and progress appear in the dashboard, including
-    progress from calls made through the chat adapters. Press `l` over a
-    server or tool to show recent logs for that server, including connection
-    and auth events, server log messages, and stdio stderr. Press `r` to
-    refresh, or `q` or <Esc> to close.
+    Open the floating dashboard. Servers start collapsed; press <Enter> to
+    expand or collapse a server and <Space> to do the same from a tool row.
+    On a tool row, <Enter> tests the tool with JSON arguments. Press `t` to
+    toggle availability or `a` to set a tool's approval. Servers shows live
+    call progress, including calls through the chat adapters. Press `R` to
+    reconnect a configured server or `r` to refresh all tool lists.
+
+    Press `l` over a server or tool to open Logs for that server: connection
+    and auth events, server log messages, and stdio stderr. Use `o` for the
+    most recent test result and `s` to return to Servers with the selection
+    intact. <Tab> and <S-Tab> cycle through tabs. `q` and <Esc> close the popup.
 
                                                                  *:MCPImport*
 :MCPImport {file}
