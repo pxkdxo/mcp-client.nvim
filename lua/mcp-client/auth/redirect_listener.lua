@@ -7,7 +7,7 @@
 --- need for curl. Every other HTTP(S) call in this plugin still uses curl.
 ---
 --- Security invariants (do not weaken):
----   * Binds to 127.0.0.1 explicitly, never 0.0.0.0.
+---   * Binds to an IPv4 or IPv6 loopback address.
 ---   * `state` is validated BEFORE the authorization `code` is accepted;
 ---     a mismatched callback is rejected outright and its code is never
 ---     handed to the token-exchange stage.
@@ -16,11 +16,24 @@
 ---   * No secrets in error text: a rejected callback's `code` is never
 ---     interpolated into an error message.
 local uv = vim.uv or vim.loop
+local token_request = require("mcp-client.auth.token_request")
 
 local RedirectListener = {}
 RedirectListener.__index = RedirectListener
 
 local DEFAULT_TIMEOUT_MS = 300000 -- 5 minutes for the user to complete the browser flow.
+
+function RedirectListener.parse_uri(uri)
+  if type(uri) ~= "string" or uri:find("[%s%c\\?#]") then
+    return nil
+  end
+  local authority, port, path = uri:match("^http://([^/]+):(%d+)(/.*)$")
+  port = tonumber(port)
+  local host = authority == "[::1]" and "::1" or authority == "127.0.0.1" and authority
+  if host and port and port >= 1 and port <= 65535 then
+    return { host = host, port = port, path = path }
+  end
+end
 
 --- Percent-decode a single query-string value.
 local function url_decode(value)
@@ -61,6 +74,7 @@ function RedirectListener.new(opts)
     _require_issuer = opts.require_issuer,
     _on_result = opts.on_result,
     _timeout_ms = opts.timeout_ms or DEFAULT_TIMEOUT_MS,
+    _redirect_uri = opts.redirect_uri,
     _done = false,
     _server = nil,
     _timer = nil,
@@ -77,34 +91,39 @@ end
 --- @param on_result fun(result: table)
 function RedirectListener:set_on_result(on_result)
   assert(type(on_result) == "function", "on_result must be a function")
+  if self._done then
+    return false
+  end
   self._on_result = on_result
+  return true
 end
 
 --- Bind the listener and begin accepting the single redirect callback.
 --- @return boolean started, string|nil err
 function RedirectListener:start()
+  local address = self._redirect_uri and RedirectListener.parse_uri(self._redirect_uri)
+  if self._redirect_uri and not address then
+    return false, "invalid loopback redirect URI"
+  end
+  address = address or { host = "127.0.0.1", port = 0, path = "/callback" }
   local server = uv.new_tcp()
-  -- Explicit loopback bind. Port 0 asks the OS for an ephemeral port.
-  local ok, bind_err = pcall(function()
-    assert(server:bind("127.0.0.1", 0))
+  local ok, listen_err = pcall(function()
+    assert(server:bind(address.host, address.port))
+    assert(server:listen(16, function(err)
+      if not err and not self._done then
+        self:_accept()
+      end
+    end))
   end)
   if not ok then
-    if not server:is_closing() then
-      server:close()
-    end
-    return false, "could not bind loopback redirect listener: " .. tostring(bind_err)
+    server:close()
+    return false, "could not start loopback redirect listener: " .. tostring(listen_err)
   end
 
   self._server = server
   self.port = server:getsockname().port
-  self.redirect_uri = string.format("http://127.0.0.1:%d/callback", self.port)
-
-  server:listen(16, function(listen_err)
-    if listen_err or self._done then
-      return
-    end
-    self:_accept()
-  end)
+  self.redirect_uri = self._redirect_uri or string.format("http://127.0.0.1:%d/callback", self.port)
+  self._path = address.path
 
   self._timer = uv.new_timer()
   self._timer:start(self._timeout_ms, 0, function()
@@ -125,17 +144,13 @@ function RedirectListener:_accept()
     end
     return
   end
-  table.insert(self._clients, client)
+  self._clients[client] = true
 
   local buf = ""
   client:read_start(function(read_err, chunk)
-    if read_err then
-      if not client:is_closing() then
-        client:close()
-      end
-      return
-    end
-    if not chunk then
+    if read_err or not chunk or #buf + #chunk > 16384 then
+      self._clients[client] = nil
+      client:close()
       return
     end
     buf = buf .. chunk
@@ -145,41 +160,42 @@ function RedirectListener:_accept()
       return
     end
 
-    local path = buf:match("^%u+%s+(%S+)%s+HTTP/")
-    self:_respond(client)
-    self:_handle_callback(path)
+    client:read_stop()
+    local target = buf:match("^GET%s+(%S+)%s+HTTP/") or ""
+    local path, query = target:match("^([^?]*)(.*)$")
+    local matches = path == self._path
+    self:_respond(client, matches)
+    if matches then
+      self:_handle_callback(query:sub(2))
+    end
   end)
 end
 
 --- Send a fixed, secret-free browser-facing page, then move on. The response
 --- body deliberately contains no code, state, or token -- just a human note.
-function RedirectListener:_respond(client)
+function RedirectListener:_respond(client, matches)
   local body = "<!doctype html><html><body>"
     .. "<p>Authorization received. You can close this window and return to Neovim.</p>"
     .. "</body></html>"
-  local response = "HTTP/1.1 200 OK\r\n"
+  local response = (matches and "HTTP/1.1 200 OK\r\n" or "HTTP/1.1 404 Not Found\r\n")
     .. "Content-Type: text/html\r\n"
     .. "Content-Length: "
     .. tostring(#body)
     .. "\r\n"
     .. "Connection: close\r\n\r\n"
     .. body
-  pcall(function()
-    client:write(response, function()
-      if not client:is_closing() then
-        client:close()
-      end
-    end)
+  self._clients[client] = nil
+  client:write(response, function()
+    client:close()
   end)
 end
 
 --- Validate the callback and, only on a validated state, capture the code.
-function RedirectListener:_handle_callback(path)
+function RedirectListener:_handle_callback(query)
   if self._done then
     return
   end
 
-  local query = path and path:match("%?(.*)$") or ""
   local params = parse_query(query)
 
   -- State must be validated before the code or error field is read; a
@@ -196,7 +212,7 @@ function RedirectListener:_handle_callback(path)
   -- surface -- it carries no secret.
   if params.error and params.error ~= "" then
     return self:_finish({
-      err = "authorization server returned error: " .. params.error,
+      err = "authorization server returned error: " .. (token_request.error_code(params.error) or "unknown error"),
     })
   end
 
@@ -228,7 +244,7 @@ function RedirectListener:_teardown()
   end
   self._timer = nil
 
-  for _, client in ipairs(self._clients) do
+  for client in pairs(self._clients) do
     if not client:is_closing() then
       client:close()
     end

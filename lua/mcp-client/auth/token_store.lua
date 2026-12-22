@@ -114,6 +114,7 @@ local PERSISTED_FIELDS = {
   "scope",
   "token_endpoint",
   "client_id",
+  "token_endpoint_auth_method",
   "resource",
   "issuer",
   "server_url",

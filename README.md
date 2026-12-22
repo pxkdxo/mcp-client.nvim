@@ -3,20 +3,23 @@
 [![Tests](https://github.com/pxkdxo/mcp-client.nvim/actions/workflows/test.yml/badge.svg)](https://github.com/pxkdxo/mcp-client.nvim/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A [Model Context Protocol (MCP)][mcp] client for Neovim. Manage MCP servers
-with `:MCP` and use their tools, resources, and prompts in [Avante][avante] or
-[CodeCompanion][codecompanion].
+Connect Neovim directly to [Model Context Protocol (MCP)][mcp] servers, with no
+Node.js or hub daemon required. Manage servers with `:MCP` and use their tools,
+resources, and prompts in [Avante][avante] or [CodeCompanion][codecompanion].
 
 [Installation](#installation) · [Usage](#usage) · [Configuration](#configuration) ·
 [Integrations](#integrations) · [Help](doc/mcp-client.txt)
 
+![The mcp-client.nvim dashboard](assets/dashboard.png)
+
 ## Features
 
-- Floating dashboard for server status, tool approvals, test calls, and logs.
+- Floating dashboard for tool search, test calls, approvals, logs, and resource and prompt previews.
 - Stdio, Streamable HTTP, and legacy HTTP+SSE transports, plus in-process Lua servers.
 - MCP 2026-07-28 with fallback to handshake-based revisions through 2024-11-05.
-- OAuth sign-in and token refresh for remote servers, with per-tool approval rules.
+- OAuth sign-in and token refresh, with dynamic and pre-registered client support.
 - JSON config import from `mcpServers` or VS Code `servers` files.
+- Optional live buffer and LSP tools, including in CodeCompanion ACP chats.
 
 ## Requirements
 
@@ -31,24 +34,22 @@ with `:MCP` and use their tools, resources, and prompts in [Avante][avante] or
 ```lua
 {
   "pxkdxo/mcp-client.nvim",
-  opts = {
-    servers = {
-      local_mcp = { url = "http://localhost:3000/mcp" },
-    },
-  },
+  opts = { builtin_neovim = true },
 }
 ```
 
-Replace the example URL with your server's endpoint. For another plugin
-manager, install the plugin and pass the same `opts` table to
+Run `:MCP`, expand `neovim` with `<Space>`, and press `<Enter>` on `list_buffers`
+to try a tool. Add a `servers` table under `opts` to connect to your own servers
+(see [Configuration](#configuration)). For another plugin manager, install
+the plugin and pass the same `opts` table to
 `require("mcp-client").setup(opts)`.
 
 ## Usage
 
 Run `:MCP` to open the dashboard. Navigate with `j` and `k`; press `q` or
 `Esc` to return to the editor. Use `Tab` and `Shift-Tab` to cycle between
-Servers, Logs, and Results. The server list starts collapsed and loads tools
-as you expand each server.
+Servers, Logs, and Results. Servers start collapsed and show their tool counts
+automatically when connected.
 
 | Key | Action |
 | --- | --- |
@@ -58,9 +59,12 @@ as you expand each server.
 | `a` | Set a tool's approval rule. |
 | `r` | Reconnect the selected configured server. |
 | `R` | Refresh all tool lists. |
+| `f` | Find a tool by server, name, or description, including under collapsed servers. |
+| `b` | Read resources or preview prompts from the selected server. |
+| `A` | Sign in to the selected server with OAuth. |
 | `s` | Return to the server and tool list. |
 | `l` | Open Logs for the selected server or tool's server. |
-| `o` | Open Results for the most recent test call. |
+| `o` | Show the most recent tool test, resource read, or prompt preview. |
 
 ### Commands
 
@@ -91,7 +95,9 @@ require("mcp-client").setup({
 
 For remote HTTP servers, use HTTPS and either run `:MCPAuth <server>` or
 provide a bearer token through `headers.Authorization`. OAuth tokens are kept
-in the macOS keychain when available, or in a private file.
+in the macOS keychain when available, or in a private file. See
+`:help mcp-client-auth` for client secrets, metadata documents, fixed loopback
+callbacks, issuer selection, and scopes.
 
 To load a trusted JSON file on every startup:
 
@@ -136,6 +142,29 @@ require("codecompanion").setup({
 
 Use `/mcp_resources` to attach MCP resources. For adapter refresh on connection
 or list changes, see `:help mcp-client-events`.
+
+#### ACP and live editor tools
+
+On Unix, use this setup and open a new CodeCompanion chat with an ACP adapter.
+If you already call `mcp-client.setup()`, add `builtin_neovim` to that call.
+
+```lua
+require("mcp-client").setup({ builtin_neovim = true })
+
+require("codecompanion").setup({
+  extensions = {
+    ["mcp-client"] = {
+      callback = "mcp-client.adapters.codecompanion",
+      opts = { acp = { servers = { "neovim" } } },
+    },
+  },
+})
+```
+
+This exposes the `neovim` server for listing buffers, reading unsaved text,
+viewing diagnostics, and querying attached language servers. Set `acp = true`
+to share tools from all enabled, connected servers with ACP sessions. ACP calls
+use the same tool approvals as `:MCP` and HTTP chat.
 
 ## Troubleshooting
 

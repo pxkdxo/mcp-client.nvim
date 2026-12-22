@@ -25,7 +25,7 @@ function M.call(client, name, arguments, source, callback, opts)
     arguments = vim.empty_dict()
   end
   local settled, running = false, nil
-  local function finish(err, output)
+  local function finish(err, output, payload)
     if not settled then
       settled = true
       if running then
@@ -36,7 +36,7 @@ function M.call(client, name, arguments, source, callback, opts)
           activity.log(client.tool_policy, "info", name .. ": completed")
         end
       end
-      callback(err, output)
+      callback(err, output, payload)
     end
   end
   local function decision()
@@ -56,11 +56,12 @@ function M.call(client, name, arguments, source, callback, opts)
       if request_err then
         return finish(tostring(request_err))
       end
-      local parsed, output = pcall(M.result, rpc.unwrap_result(result))
+      local payload = rpc.unwrap_result(result)
+      local parsed, output = pcall(M.result, payload)
       if not parsed then
         return finish("Invalid MCP tool result: " .. tostring(output))
       end
-      finish(nil, output)
+      finish(nil, output, payload)
     end, {
       on_progress = function(update)
         activity.update(running, update)

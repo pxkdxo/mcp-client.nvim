@@ -65,6 +65,7 @@ new configuration. It never opens a browser login (see |:MCPAuth|).
 
       -- Native, in-process servers (|mcp-client-native|).
       native_servers = { my_server = require("my.native.server") },
+      builtin_neovim = false, -- opt in to live editor tools
 
       -- Client-feature handlers for every server (|mcp-client-handlers|).
       handlers = {},
@@ -102,9 +103,8 @@ Server config fields:
                     legacy (3000).
   reconnect         Backoff tuning: `initial_delay`, `max_delay`,
                     `growth_factor`, `max_attempts`.
-  auth              `token_store` for your own store, `client_id` for a
-                    pre-registered OAuth client or metadata document URL, and
-                    `scope` for default OAuth scopes (|mcp-client-auth|).
+  auth              OAuth client, issuer, callback, scope, and token storage
+                    settings (|mcp-client-auth|).
   tool_policy       Filters and approval rules (|mcp-client-tool-access|).
 
 A stdio server that exits unexpectedly fails its pending requests with its
@@ -134,9 +134,9 @@ settings produce errors.
 
 Tool access                                         *mcp-client-tool-access*
 
-Avante, CodeCompanion, and |:MCP| ask for approval before calling tools by
-default. Set `tool_policy` in `setup()` for defaults, or in a remote or
-native server's config to override them. For example: >lua
+Avante, CodeCompanion (HTTP and ACP), and |:MCP| ask for approval before
+calling tools by default. Set `tool_policy` in `setup()` for defaults, or
+in a remote or native server's config to override them. For example: >lua
     tool_policy = {
       enabled = true,
       allow = { "read_*", "search_?" },
@@ -246,6 +246,29 @@ optional metadata, and `handler`. Templates can use `{variable}` and
 `{/variable}`. A resource read passes its `uri` and decoded `variables` to
 the handler. Set `async = true` on the entry for a deferred handler.
 
+Built-in editor tools                                   *mcp-client-editor*
+
+Set `builtin_neovim = true` in `setup()` to register the `neovim` server, or
+pass `builtin_neovim = { tool_policy = { ... } }` for server-specific policy.
+It exposes the following tools to the dashboard and chat adapters:
+
+  list_buffers     Loaded, listed editor buffers, including modified state
+                   and the focused editor cursor.
+  get_buffer       Read live text from a loaded editor buffer. Optional
+                   `start_line` and `end_line` are one-based and inclusive.
+                   A response includes up to 500 lines and 64 KiB of text.
+  get_diagnostics  The first 100 current diagnostics in a buffer.
+  lsp_query        Query an attached language server for `definition`,
+                   `type_definition`, `implementation`, `references`,
+                   `hover`, or `document_symbols`. Select a language server
+                   by name with `client`. Responses use the selected
+                   language server's native positions and offset encoding.
+
+Use the numeric `buffer` ID from `list_buffers` to target a buffer. Omit
+`buffer` to use the current editor window or a visible editor window behind
+the dashboard or chat. Position inputs use one-based lines and byte columns,
+defaulting to that window's cursor. The tools do not load files from disk.
+
 ==============================================================================
 7. Authentication                                            *mcp-client-auth*
 
@@ -260,6 +283,46 @@ macOS keychain when available, else a 0600 JSON file under
 Use |:MCPAuth| to sign in and |:MCPLogout| to remove a stored token.
 Existing name-only entries are reused when their recorded resource matches
 the endpoint; sign in again if an older entry has no matching resource.
+
+Per-server `auth` settings for |:MCPAuth|: >
+    auth = {
+      issuer = "https://accounts.example.com",
+      client_id = "neovim-app",
+      client_secret = vim.env.EXAMPLE_OAUTH_CLIENT_SECRET,
+      token_endpoint_auth_method = "client_secret_basic",
+      redirect_uri = "http://127.0.0.1:3189/oauth/callback",
+      redirect_timeout_ms = 300000,
+      scope = { "read", "offline_access" },
+      authorization_params = { prompt = "consent" },
+    }
+<
+  issuer                      Select an issuer advertised by the MCP server.
+                              Defaults to the first advertised issuer.
+  client_id                   Pre-registered client ID. When no ID or
+                              metadata URL is configured, use dynamic
+                              registration if the provider advertises it.
+  client_metadata_url         HTTPS client metadata document URL with a
+                              non-root path. Alternative to `client_id`.
+  client_secret               Secret for a pre-registered client. Requires
+                              both `issuer` and `client_id`. Used at the
+                              token endpoint for sign-in and refresh.
+  token_endpoint_auth_method  `none`, `client_secret_basic`, or
+                              `client_secret_post`. Defaults to
+                              `client_secret_basic` with a secret, otherwise
+                              `none`.
+  redirect_uri                Optional fixed callback with a port and path on
+                              `http://127.0.0.1` or `http://[::1]`. Defaults to
+                              an ephemeral IPv4 port and `/callback`.
+  redirect_timeout_ms         Callback wait in milliseconds (300000).
+  scope                       String or list of requested scopes. Defaults
+                              to the scope in the server's challenge.
+  authorization_params        Extra string query parameters for the browser
+                              authorization request, such as `prompt`.
+                              Protocol parameters cannot be replaced.
+  client_name                 Display name used in dynamic registration.
+
+Client secrets are read from Lua configuration for each token request; they
+are neither saved with the tokens nor included in the public client config.
 
 Set `auth.token_store` to use your own store. For example: >lua
     local TokenStore = require("mcp-client.auth.token_store")
@@ -308,22 +371,48 @@ tool parameter format. The adapters include server instructions alongside the
 tools. Tool aliases may differ from the original names to meet provider name
 limits or avoid collisions.
 
+CodeCompanion ACP                                      *mcp-client-acp*
+
+On Unix, enable the ACP bridge in the CodeCompanion extension: >
+    require("codecompanion").setup({
+      extensions = {
+        ["mcp-client"] = {
+          callback = "mcp-client.adapters.codecompanion",
+          opts = { acp = true },
+        },
+      },
+    })
+<
+New CodeCompanion ACP sessions receive a stdio MCP entry that relays tool
+calls to this Neovim process over a private Unix socket. Existing ACP server
+entries are preserved. The bridge serves enabled, connected servers and
+applies the same tool filtering and approvals as |:MCP|. Set
+`opts.acp = { servers = { "neovim", "my_server" } }` to restrict which
+servers it exposes. Names are the configured keys for remote servers and
+the registered names of native servers. Enable |mcp-client-editor| to make
+the built-in editor tools available to ACP.
+
 ==============================================================================
 9. Commands                                              *mcp-client-commands*
 
                                                                        *:MCP*
 :MCP
-    Open the floating dashboard. Servers start collapsed; press <Space>
-    on a server or tool row to expand or collapse its tools. Press <Enter>
-    on a tool to test it with JSON arguments, `t` to toggle availability, or
-    `a` to set a tool's approval. Servers shows live call progress, including
-    calls through the chat adapters. Press `r` to reconnect a configured
-    server or `R` to refresh all tool lists.
+    Open the floating dashboard. Servers start collapsed and display their
+    tool counts when connected. Press <Space> on a server or tool row to
+    expand or collapse its tools. Press `f` to find a tool across servers,
+    including collapsed rows. Press <Enter> on a tool to test it. The JSON
+    argument prompt shows required parameters and fills declared defaults.
+    Press `t` to toggle availability or `a` to set a tool's approval.
+    Servers shows live call progress, including calls through chat adapters.
+    Press `r` to reconnect a configured server, `R` to refresh all tool lists,
+    or `A` to sign in with OAuth.
 
     Press `l` over a server or tool to open Logs for that server: connection
-    and auth events, server log messages, and stdio stderr. Use `o` for the
-    most recent test result and `s` to return to Servers with the selection
-    intact. <Tab> and <S-Tab> cycle through tabs. `q` and <Esc> close the popup.
+    and auth events, server log messages, and stdio stderr. Press `b` to
+    browse its resources, resource templates, and prompts. Results (`o`)
+    shows the most recent read, preview, or test call. Press `s` to
+    return to Servers with the selection intact. <Tab> and <S-Tab> cycle
+    through tabs. `q` and <Esc> close the popup.
 
                                                                  *:MCPImport*
 :MCPImport {file}

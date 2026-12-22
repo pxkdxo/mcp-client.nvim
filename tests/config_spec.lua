@@ -271,33 +271,25 @@ describe("config.setup (orchestration)", function()
       end
     )
 
-    it(
-      "regression: the connect-failure auth hint saves under the store's actual (possibly-namespaced) key, not the bare server name",
-      function()
-        stub_connect({ fail = "connection refused" })
-        local real_notify = vim.notify
-        local notified
-        vim.notify = function(msg, _level)
-          notified = msg
-        end
-        config.setup({
-          servers = { remote = { url = "https://server.example.com/mcp" } },
-          token_store = { backend = "file", data_home = vim.fn.tempname(), key = "shared" },
-        })
-        vim.wait(30, function()
-          return false
-        end)
-        vim.notify = real_notify
-
-        assert.is_not_nil(notified)
-        local store = config.get_hub("remote").token_store
-        assert.are.equal("shared:remote", store.key)
-        -- The printed snippet must save under the store's real, namespaced
-        -- key -- not the bare server name, which setup() never looks up.
-        assert.is_not_nil(notified:find("key = " .. vim.inspect(store.key), 1, true))
-        assert.is_nil(notified:find('key = "remote"', 1, true))
+    it("directs users to the configured OAuth flow when no token is saved", function()
+      stub_connect({ fail = "connection refused" })
+      local real_notify = vim.notify
+      local notified
+      vim.notify = function(msg, _level)
+        notified = msg
       end
-    )
+      config.setup({
+        servers = { remote = { url = "https://server.example.com/mcp" } },
+        token_store = { backend = "file", data_home = vim.fn.tempname(), key = "shared" },
+      })
+      vim.wait(30, function()
+        return false
+      end)
+      vim.notify = real_notify
+
+      assert.is_not_nil(notified)
+      assert.matches(":MCPAuth", notified, 1, true)
+    end)
 
     it("does not overwrite a caller-supplied token_store on a server", function()
       local calls = stub_connect()

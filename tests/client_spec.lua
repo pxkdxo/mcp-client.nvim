@@ -615,7 +615,7 @@ describe("client (session + reconnect + event API)", function()
       client.connect({
         url = double.url .. "/mcp",
         name = "serverSecret",
-        auth = { token_store = store },
+        auth = { token_store = store, client_secret = "fixture-client-secret" },
       }, {
         on_connect = function(c, e)
           got = { client = c, err = e }
@@ -635,6 +635,7 @@ describe("client (session + reconnect + event API)", function()
       -- No token material anywhere in the exposed config, however nested.
       local dumped = vim.inspect(got.client.config)
       assert.is_nil(dumped:find("SECRET-live-access-token", 1, true))
+      assert.is_nil(dumped:find("fixture-client-secret", 1, true))
 
       -- get_clients() returns the same exposed shape (it's the same object),
       -- so the leak-free guarantee holds for every caller of get_clients()

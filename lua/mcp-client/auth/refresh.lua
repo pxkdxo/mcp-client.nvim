@@ -13,33 +13,11 @@
 
 local curl = require("mcp-client.transport.http")
 local tls = require("mcp-client.transport.tls")
+local token_request = require("mcp-client.auth.token_request")
 
 local M = {}
 
 local REQUEST_TIMEOUT_MS = 30000
-
-local function url_encode(value)
-  return (
-    tostring(value):gsub("[^%w%-._~]", function(char)
-      return string.format("%%%02X", string.byte(char))
-    end)
-  )
-end
-
-local function form_encode(params)
-  local parts = {}
-  for key, value in pairs(params) do
-    table.insert(parts, url_encode(key) .. "=" .. url_encode(value))
-  end
-  return table.concat(parts, "&")
-end
-
-local function oauth_error(decoded)
-  if type(decoded) == "table" and type(decoded.error) == "string" then
-    return decoded.error
-  end
-  return nil
-end
 
 --- Exchange a stored token's refresh_token for a fresh access token.
 ---
@@ -55,7 +33,7 @@ end
 ---   refresh metadata carried forward. On a revoked/absent refresh token,
 ---   result is nil and err is a "re-authentication required" message
 ---   (secret-free).
-function M.refresh(token, callback)
+function M.refresh(token, callback, auth)
   assert(type(token) == "table", "refresh: token table is required")
 
   if type(token.refresh_token) ~= "string" or token.refresh_token == "" then
@@ -70,25 +48,35 @@ function M.refresh(token, callback)
     return callback(nil, "token refresh: re-authentication required (invalid token endpoint URL)")
   end
 
-  local params = {
+  auth = auth or {}
+  local recorded_method = token.token_endpoint_auth_method or "none"
+  local configured_client = auth.client_metadata_url or auth.client_id
+  local credentials = vim.tbl_extend("force", auth, { client_id = token.client_id or "" })
+  local method, auth_err = token_request.method(credentials)
+  if not method then
+    return callback(nil, "token refresh: re-authentication required (" .. auth_err .. ")")
+  end
+  if
+    method ~= recorded_method
+    or (configured_client and configured_client ~= token.client_id)
+    or (auth.issuer and auth.issuer ~= token.issuer)
+    or (method ~= "none" and (not auth.issuer or not configured_client))
+  then
+    return callback(nil, "token refresh: re-authentication required (OAuth client settings changed)")
+  end
+  if token.client_id == nil then
+    credentials.client_id = nil
+  end
+  local headers, body = token_request.prepare({
     grant_type = "refresh_token",
     refresh_token = token.refresh_token,
-    client_id = token.client_id,
-  }
-  -- RFC 8707: re-send the resource indicator when we have one.
-  if token.resource then
-    params.resource = token.resource
-  end
-  if token.scope then
-    params.scope = token.scope
-  end
+    resource = token.resource,
+    scope = token.scope,
+  }, credentials, method)
 
   curl.post(token.token_endpoint, {
-    headers = {
-      ["Content-Type"] = "application/x-www-form-urlencoded",
-      ["Accept"] = "application/json",
-    },
-    body = form_encode(params),
+    headers = headers,
+    body = body,
     timeout = REQUEST_TIMEOUT_MS,
     callback = vim.schedule_wrap(function(response)
       if not response then
@@ -97,7 +85,7 @@ function M.refresh(token, callback)
 
       local ok, decoded = pcall(vim.json.decode, response.body)
       if response.status < 200 or response.status >= 300 then
-        local code = ok and oauth_error(decoded)
+        local code = ok and type(decoded) == "table" and token_request.error_code(decoded.error)
         -- Any error status on the refresh grant is terminal (no retry loop);
         -- surface the OAuth error code, never the token.
         return callback(
@@ -130,6 +118,7 @@ function M.refresh(token, callback)
         -- Carry the refresh metadata forward so the *next* refresh works.
         token_endpoint = token.token_endpoint,
         client_id = token.client_id,
+        token_endpoint_auth_method = token.token_endpoint_auth_method,
         resource = token.resource,
         issuer = token.issuer,
         server_url = token.server_url,
@@ -139,7 +128,7 @@ function M.refresh(token, callback)
     on_error = vim.schedule_wrap(function(err)
       -- Network failure, not a rejected grant: distinct from re-auth-required
       -- so the caller can retry rather than forcing a full re-authorization.
-      callback(nil, "token refresh: request failed: " .. (err.message or "unknown error"))
+      callback(nil, "token refresh: request failed" .. (err.exit == 28 and " (timed out)" or ""))
     end),
   })
 end

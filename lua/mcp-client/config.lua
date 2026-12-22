@@ -163,7 +163,7 @@ local function resolve_token_store(name, server_config, store_opts)
   if supplied then
     return supplied
   end
-  if not server_config.url or tls.is_localhost(server_config.url) then
+  if not server_config.url or (tls.is_localhost(server_config.url) and not next(server_config.auth or {})) then
     return nil
   end
   if not tls.parse_url(server_config.url) then
@@ -234,40 +234,9 @@ local function connect_server(name, server_config, opts)
         if store and has_url and not tls.is_localhost(server_config.url) then
           local auth_status = store:status()
           if not auth_status.has_token then
-            -- Fail-closed refusal: no credential configured at all.
-            -- The snippet below saves to store.key (the resolved,
-            -- possibly-namespaced key), not the bare server name --
-            -- an `opts.token_store.key` prefix would otherwise make
-            -- this snippet save the token where setup() never looks.
-            msg = msg
-              .. "\n"
-              .. string.format(
-                "No stored token for this server yet. Authenticate once with:\n"
-                  .. "  require('mcp-client.auth.dcr').run_flow({ server_url = %q }, function(token, ferr)\n"
-                  .. "    if token then require('mcp-client.auth.token_store')\n"
-                  .. "      .new({ key = %q }):save(token) end\n"
-                  .. "  end)\n"
-                  .. "then re-run setup() (or restart Neovim).",
-                server_config.url,
-                store.key
-              )
+            msg = msg .. "\nNo stored token for this server. Run :MCPAuth with the server name."
           elseif auth_status.expired then
-            -- Stored token exists but refresh (already attempted before
-            -- dialing) failed, e.g. a revoked refresh token or network error.
-            msg = msg
-              .. "\n"
-              .. string.format(
-                "The stored token was expired and the automatic refresh failed. "
-                  .. "Re-authenticate once with:\n"
-                  .. "  require('mcp-client.auth.dcr').run_flow({ server_url = %q }, function(token, ferr)\n"
-                  .. "    if token then require('mcp-client.auth.token_store')\n"
-                  .. "      .new({ key = %q }):save(token) end\n"
-                  .. "  end)\n"
-                  .. "then re-run setup() (or restart Neovim) -- or, if this looks like a "
-                  .. "transient network failure rather than a revoked token, just retry.",
-                server_config.url,
-                store.key
-              )
+            msg = msg .. "\nThe stored token could not be refreshed. Reconnect to retry or sign in again with :MCPAuth."
           end
         end
         vim.schedule(function()
@@ -339,6 +308,18 @@ function M.setup(opts)
   M._reset()
   mcp_client._reset_registry()
   state.server_defaults = { handlers = opts.handlers, token_store = opts.token_store, tool_policy = opts.tool_policy }
+
+  if opts.builtin_neovim then
+    assert(opts.builtin_neovim == true or type(opts.builtin_neovim) == "table", "setup: invalid builtin_neovim")
+    assert(not (opts.native_servers and opts.native_servers.neovim), "setup: native_servers.neovim is reserved")
+    local server = vim.tbl_extend(
+      "force",
+      require("mcp-client.builtin.neovim"),
+      type(opts.builtin_neovim) == "table" and { tool_policy = opts.builtin_neovim.tool_policy } or {}
+    )
+    native.register(server, policy.new(server.name, server, opts.tool_policy))
+    M._record_native(server.name)
+  end
 
   -- Native, in-process servers registered first so they are already in
   -- get_clients() when adapters/health run.

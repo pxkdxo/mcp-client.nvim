@@ -578,7 +578,7 @@ local function ensure_fresh_token(entry, proceed, on_error)
     for _, waiter in ipairs(waiters) do
       waiter.proceed()
     end
-  end)
+  end, entry.config.auth)
 end
 
 local MAX_INPUT_ROUNDS = 10
@@ -893,6 +893,9 @@ end
 local function build_exposed_config(entry)
   local exposed = vim.tbl_extend("force", {}, entry.config)
   exposed.headers = redact_headers(entry.config.headers)
+  if exposed.auth and exposed.auth.client_secret ~= nil then
+    exposed.auth = vim.tbl_extend("force", exposed.auth, { client_secret = REDACTED_PLACEHOLDER })
+  end
   return exposed
 end
 
@@ -1242,7 +1245,7 @@ function M.connect(config, opts)
           return opts.on_connect(nil, save_err)
         end
         do_connect(config, opts, store)
-      end)
+      end, config.auth)
     end
   end
 

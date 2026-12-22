@@ -248,7 +248,15 @@ describe("commands (MCPAuth target resolution + completion)", function()
           url = "https://server.example.com/mcp",
           name = "needs_auth",
           headers = { ["X-Custom"] = "keep-me" },
-          auth = { token_store = store, client_id = "registered-client", scope = "tools:read" },
+          auth = {
+            token_store = store,
+            client_id = "registered-client",
+            scope = "tools:read",
+            issuer = "https://login.example.com",
+            client_secret = "fixture-secret",
+            redirect_uri = "http://127.0.0.1:3118/oauth/callback",
+            token_endpoint_auth_method = "client_secret_post",
+          },
         }
         config._record_hub("needs_auth", {
           url = connect_config.url,
@@ -267,6 +275,9 @@ describe("commands (MCPAuth target resolution + completion)", function()
         assert.are.equal(connect_config.url, run_flow_calls[1].server_url)
         assert.are.equal("registered-client", run_flow_calls[1].client_id)
         assert.are.equal("tools:read", run_flow_calls[1].scope)
+        assert.are.equal(connect_config.auth.redirect_uri, run_flow_calls[1].redirect_uri)
+        assert.are.equal(connect_config.auth.client_secret, run_flow_calls[1].client_secret)
+        assert.are.equal("client_secret_post", run_flow_calls[1].token_endpoint_auth_method)
 
         assert.are.equal(1, #store.saved)
         assert.are.equal("new-token", store.saved[1].access_token)

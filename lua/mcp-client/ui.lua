@@ -19,6 +19,7 @@ local tabs = {
 local toolbar = {
   "  Expand (<Space>)  Test (<Enter>)  Toggle (t)",
   "  Approval (a)      Reconnect (r)   Refresh (R)",
+  "  Find tool (f)     Browse (b)      Sign in (A)",
 }
 
 local function highlight_tabs()
@@ -28,6 +29,29 @@ end
 
 local function line(text)
   return tostring(text):gsub("%c", " ")
+end
+
+local function tool_arguments(tool)
+  local schema = type(tool.inputSchema) == "table" and tool.inputSchema or {}
+  local properties = type(schema.properties) == "table" and schema.properties or {}
+  local required = type(schema.required) == "table" and schema.required or {}
+  local params, defaults = {}, vim.empty_dict()
+  local names = vim.tbl_keys(properties)
+  table.sort(names)
+  for _, name in ipairs(names) do
+    local property = properties[name]
+    if type(property) == "table" then
+      local kind = type(property.type) == "string" and ": " .. property.type or ""
+      local marker = vim.tbl_contains(required, name) and "*" or ""
+      params[#params + 1] = line(name) .. marker .. kind
+      defaults[name] = property.default
+    end
+  end
+  local prompt = "Tool arguments (JSON object): "
+  if #params > 0 then
+    prompt = table.concat(params, ", ") .. " (* required)\n" .. prompt
+  end
+  return { prompt = prompt, default = vim.json.encode(defaults) }, required
 end
 
 local function servers()
@@ -69,13 +93,13 @@ function M.open()
   local tab, rendered_tab = servers_tab, nil
   local warning, output, server_selection
   local function render_servers(selected)
-    local lines = { toolbar[1], toolbar[2], "" }
+    local lines = vim.list_extend({}, toolbar)
     local highlights = {}
     if warning then
-      lines[3] = "  " .. line(warning)
-      highlights[3] = "DiagnosticWarn"
-      lines[4] = ""
+      lines[#lines + 1] = "  " .. line(warning)
+      highlights[#lines] = "DiagnosticWarn"
     end
+    lines[#lines + 1] = ""
     local first_server = #lines + 1
     local selected_line = first_server
     rows = {}
@@ -91,13 +115,16 @@ function M.open()
       local listing = status == "connected" and listings[live]
       local summary = ""
       if listing then
-        if listing.pending and not open then
-          summary = "  (listing tools...)"
-        elseif listing.error and not open then
-          summary = "  (list failed)"
-        elseif listing.tools then
+        if listing.tools then
           local count = #listing.tools
           summary = string.format("  (%d %s)", count, count == 1 and "tool" or "tools")
+        end
+        if not open then
+          if listing.error then
+            summary = summary .. "  (list failed)"
+          elseif listing.pending then
+            summary = summary .. "  (listing tools...)"
+          end
         end
       end
       lines[#lines + 1] = string.format(
@@ -180,16 +207,16 @@ function M.open()
     return lines, { output.failed and "DiagnosticError" or "Title" }
   end
 
-  local function render()
-    if not vim.api.nvim_buf_is_valid(buf) then
+  local function render(selection)
+    if not vim.api.nvim_win_is_valid(win) then
       return
     end
     local cursor = vim.api.nvim_win_get_cursor(win)
     local switching = tab ~= rendered_tab
     local lines, highlights
     if tab == servers_tab then
-      local selected = server_selection
-      if not switching then
+      local selected = selection or server_selection
+      if not switching and not selection then
         selected = rows[cursor[1]]
       end
       local selected_line
@@ -223,13 +250,10 @@ function M.open()
     if tab == servers_tab then
       for row, text in ipairs(toolbar) do
         for start_col, end_col in text:gmatch("()%b()()") do
-          vim.api.nvim_buf_set_extmark(
-            buf,
-            namespace,
-            row - 1,
-            start_col - 1,
-            { end_col = end_col - 1, hl_group = "Special" }
-          )
+          vim.api.nvim_buf_set_extmark(buf, namespace, row - 1, start_col - 1, {
+            end_col = end_col - 1,
+            hl_group = "Special",
+          })
         end
       end
     end
@@ -288,12 +312,13 @@ function M.open()
     current = servers()
     for _, server in ipairs(current) do
       local live = server.client
-      if live and live:state() == "connected" and policy.available(live) then
-        local listing = listings[live]
-        local open = expanded[server.policy.id]
-        if target == true or (open and not listing) or (target == live.id and (open or listing)) then
-          list_tools(live, reload_pending)
-        end
+      if
+        live
+        and live:state() == "connected"
+        and policy.available(live)
+        and (not listings[live] or target == true or target == live.id)
+      then
+        list_tools(live, reload_pending)
       end
     end
     render()
@@ -338,6 +363,34 @@ function M.open()
     render()
   end
 
+  local function selected_row()
+    if vim.api.nvim_win_is_valid(win) and tab == servers_tab then
+      return rows[vim.api.nvim_win_get_cursor(win)[1]]
+    end
+  end
+
+  local function show_result(server, tool, label, err, text)
+    if not vim.api.nvim_win_is_valid(win) then
+      return
+    end
+    local selected = selected_row()
+    output = {
+      title = string.format("Result: %s / %s  [%s]", line(server.name), line(label), err and "error" or "ok"),
+      text = tostring(err or text or ""),
+      failed = err ~= nil,
+    }
+    if
+      vim.api.nvim_get_current_win() == win
+      and selected
+      and selected.server.policy.id == server.policy.id
+      and (not tool or selected.tool and selected.tool.name == tool.name)
+    then
+      select_tab(results_tab)
+    elseif tab == results_tab then
+      render()
+    end
+  end
+
   local function toggle_tools(server)
     warning = nil
     local id = server.policy.id
@@ -374,6 +427,72 @@ function M.open()
     select_tab((tab - 2) % #tabs + 1)
   end)
   map("<Space>", selection(toggle_tools))
+  map("f", function()
+    if tab ~= servers_tab then
+      return
+    end
+    vim.ui.input({ prompt = "Find MCP tool (name or description): " }, function(query)
+      if not query or not vim.api.nvim_win_is_valid(win) or tab ~= servers_tab then
+        return
+      end
+      query = vim.trim(query):lower()
+      local choices = {}
+      for _, server in ipairs(current) do
+        local listing = listings[server.client]
+        for _, tool in ipairs(listing and listing.tools or {}) do
+          local text =
+            table.concat({ server.name, tool.name, line(tool.title or ""), line(tool.description or "") }, " ")
+          if text:lower():find(query, 1, true) then
+            choices[#choices + 1] = { server = server, tool = tool }
+          end
+        end
+      end
+      if #choices == 0 then
+        return warn("No listed tools matched the search")
+      end
+      vim.ui.select(choices, {
+        prompt = "MCP tool",
+        format_item = function(choice)
+          return line(choice.server.name) .. " / " .. line(choice.tool.name)
+        end,
+      }, function(choice)
+        if not choice or not vim.api.nvim_win_is_valid(win) or tab ~= servers_tab then
+          return
+        end
+        expanded[choice.server.policy.id] = true
+        warning = nil
+        render(choice)
+      end)
+    end)
+  end)
+  map(
+    "b",
+    selection(function(server)
+      if not server.client or server.client:state() ~= "connected" or not policy.available(server.client) then
+        return warn("Resources and prompts are available once the server is connected")
+      end
+      require("mcp-client.ui_browse").pick(server.client, function()
+        local row = selected_row()
+        return row and row.server.client == server.client
+      end, function(label, err, text)
+        if label then
+          show_result(server, nil, label, err, text)
+        elseif vim.api.nvim_win_is_valid(win) then
+          warn(err)
+        end
+      end)
+    end)
+  )
+  map(
+    "A",
+    selection(function(server)
+      local configured = server.config_key and config.get_hub(server.config_key)
+      if not configured or not configured.token_store or not policy.enabled(server.policy) then
+        return warn("Select an enabled server with OAuth configured")
+      end
+      commands.authenticate(server.config_key)
+    end)
+  )
   map(
     "t",
     selection(function(server, tool)
@@ -429,7 +548,8 @@ function M.open()
       if not tool then
         return toggle_tools(server)
       end
-      vim.ui.input({ prompt = "Tool arguments (JSON object): ", default = "{}" }, function(input)
+      local prompt, required = tool_arguments(tool)
+      vim.ui.input(prompt, function(input)
         if not input or not vim.api.nvim_buf_is_valid(buf) then
           return
         end
@@ -437,33 +557,13 @@ function M.open()
         if not ok or type(args) ~= "table" or vim.islist(args) then
           return warn("tool arguments must be a JSON object")
         end
+        for _, name in ipairs(required) do
+          if args[name] == nil then
+            return warn("Missing required tool argument: " .. line(name))
+          end
+        end
         tools.call(server.client, tool.name, args, ":MCP", function(err, result)
-          if not vim.api.nvim_buf_is_valid(buf) then
-            return
-          end
-          local selected = tab == servers_tab and rows[vim.api.nvim_win_get_cursor(win)[1]]
-          local failed = err ~= nil or result.is_error
-          output = {
-            title = string.format(
-              "Result: %s / %s  [%s]",
-              line(server.name),
-              line(tool.name),
-              failed and "error" or "ok"
-            ),
-            text = err or result.text,
-            failed = failed,
-          }
-          if
-            vim.api.nvim_get_current_win() == win
-            and selected
-            and selected.server.policy.id == server.policy.id
-            and selected.tool
-            and selected.tool.name == tool.name
-          then
-            select_tab(results_tab)
-          elseif tab == results_tab then
-            render()
-          end
+          show_result(server, tool, tool.name, err or result.is_error and result.text or nil, result and result.text)
         end, {
           is_cancelled = function()
             return not vim.api.nvim_buf_is_valid(buf)
@@ -479,7 +579,9 @@ function M.open()
   vim.api.nvim_create_autocmd("User", {
     group = group,
     pattern = "MCPActivity",
-    callback = render,
+    callback = function()
+      render()
+    end,
   })
   vim.api.nvim_create_autocmd("User", {
     group = group,
@@ -491,7 +593,7 @@ function M.open()
       end
       local target = (list_changed or ev.match == "MCPAttach") and ev.data and ev.data.client_id
       vim.schedule(function()
-        refresh(target, true)
+        refresh(target, list_changed)
       end)
     end,
   })

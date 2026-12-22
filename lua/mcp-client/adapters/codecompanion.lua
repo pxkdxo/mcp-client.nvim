@@ -56,6 +56,7 @@ local client = require("mcp-client.client")
 local rpc = require("mcp-client.rpc")
 local common = require("mcp-client.adapters.common")
 local policy = require("mcp-client.policy")
+local prompts = require("mcp-client.prompts")
 local resources = require("mcp-client.resources")
 local tool_calls = require("mcp-client.tools")
 
@@ -330,75 +331,21 @@ local function build_prompt_slash_command_entry(mcp_client, prompt_info)
   return prefixed_name,
     {
       description = prompt_info.description or ("MCP prompt " .. prompt_info.name),
-      --- Argument collection is continuation-passing rather than a
-      --- loop that reads a variable after `vim.ui.input()` returns:
-      --- async providers (e.g. snacks.nvim) defer `on_confirm` to a
-      --- later event-loop tick instead of calling it before
-      --- returning, so `collect(i)` only proceeds to the next
-      --- argument (or issues the request once all are collected)
-      --- from inside `vim.ui.input`'s own callback. This works
-      --- under both a synchronous provider (recursion happens
-      --- immediately) and an async one (recursion happens whenever
-      --- the user submits that argument's prompt).
       callback = function(chat)
         if not policy.available(mcp_client) then
           return vim.notify("mcp-client: server is disabled or unavailable", vim.log.levels.WARN)
         end
-        local arguments = vim.empty_dict()
-        local declared = prompt_info.arguments or {}
-
-        local function issue_request()
-          if not policy.available(mcp_client) then
+        prompts.get(mcp_client, prompt_info, function(err, messages)
+          if err or chat.bufnr and not vim.api.nvim_buf_is_valid(chat.bufnr) then
             return
           end
-          pcall(function()
-            mcp_client:request({
-              jsonrpc = "2.0",
-              id = rpc.next_id(),
-              method = "prompts/get",
-              params = { name = prompt_info.name, arguments = arguments },
-            }, function(err, result, _response)
-              if err then
-                return
-              end
-              local payload = rpc.unwrap_result(result)
-              if type(payload) ~= "table" or type(payload.messages) ~= "table" then
-                return
-              end
-              for _, message in ipairs(payload.messages) do
-                chat:add_message({
-                  role = message.role or "user",
-                  content = tool_calls.result({ content = { message.content } }).text,
-                })
-              end
-            end)
-          end)
-        end
-
-        local function collect(i)
-          local arg_info = declared[i]
-          if arg_info == nil then
-            return issue_request()
+          for _, message in ipairs(messages) do
+            chat:add_message({
+              role = message.role or "user",
+              content = tool_calls.result({ content = { message.content } }).text,
+            })
           end
-          vim.ui.input({
-            prompt = string.format(
-              "%s%s: ",
-              arg_info.name,
-              arg_info.description and (" (" .. arg_info.description .. ")") or ""
-            ),
-          }, function(input)
-            if input == nil then
-              if arg_info.required then
-                return -- abort: a required argument was cancelled
-              end
-            else
-              arguments[arg_info.name] = input
-            end
-            collect(i + 1)
-          end)
-        end
-
-        collect(1)
+        end)
       end,
     }
 end
@@ -555,10 +502,12 @@ end
 --- entry per currently-known client, publishes tools, and registers one
 --- slash-command entry per currently-cached MCP prompt, so a chat buffer
 --- opened after `setup()` already sees whatever is synchronously available
---- (native clients) without requiring a manual first refresh. `opts` is
---- accepted per the extension contract but this adapter needs no
---- configuration of its own.
-function M.setup(_opts)
+--- (native clients) without requiring a manual first refresh.
+function M.setup(opts)
+  local acp = opts and opts.acp
+  if acp or package.loaded["mcp-client.adapters.codecompanion_acp"] then
+    require("mcp-client.adapters.codecompanion_acp").setup(acp)
+  end
   vim.api.nvim_create_autocmd("User", {
     group = vim.api.nvim_create_augroup("MCPClientCodeCompanion", { clear = true }),
     pattern = "MCPPolicyChanged",

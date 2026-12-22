@@ -43,6 +43,37 @@ function M.append_choices(choices, client, items, field)
   end
 end
 
+function M.open(choice, callback)
+  local function read(uri)
+    M.read(choice.client, uri, function(err, content)
+      callback(err, content, uri)
+    end)
+  end
+  if choice.field == "uri" then
+    return read(choice.item.uri)
+  end
+  local parsed, err = template.parse(choice.item.uriTemplate)
+  if not parsed then
+    return callback(err)
+  end
+  local values = {}
+  local function collect(i)
+    local name = parsed.variables[i]
+    if not name then
+      return read(template.expand(parsed, values))
+    end
+    vim.ui.input({ prompt = name .. ": " }, function(input)
+      if input ~= nil then
+        if input ~= "" or not parsed.optional[name] then
+          values[name] = input
+        end
+        collect(i + 1)
+      end
+    end)
+  end
+  collect(1)
+end
+
 function M.pick(choices, callback)
   if #choices == 0 then
     return vim.notify("mcp-client: no resources are available", vim.log.levels.INFO)
@@ -56,37 +87,12 @@ function M.pick(choices, callback)
     if not choice then
       return
     end
-    local function attach(uri)
-      M.read(choice.client, uri, function(err, content)
-        if err then
-          return vim.notify("mcp-client: resource read failed: " .. tostring(err), vim.log.levels.WARN)
-        end
-        callback(string.format("### %s\n%s", uri, content))
-      end)
-    end
-    if choice.field == "uri" then
-      return attach(choice.item.uri)
-    end
-    local parsed, err = template.parse(choice.item.uriTemplate)
-    if not parsed then
-      return vim.notify("mcp-client: " .. err, vim.log.levels.WARN)
-    end
-    local values = {}
-    local function collect(i)
-      local name = parsed.variables[i]
-      if not name then
-        return attach(template.expand(parsed, values))
+    M.open(choice, function(err, content, uri)
+      if err then
+        return vim.notify("mcp-client: resource read failed: " .. tostring(err), vim.log.levels.WARN)
       end
-      vim.ui.input({ prompt = name .. ": " }, function(input)
-        if input ~= nil then
-          if input ~= "" or not parsed.optional[name] then
-            values[name] = input
-          end
-          collect(i + 1)
-        end
-      end)
-    end
-    collect(1)
+      callback(string.format("### %s\n%s", uri, content))
+    end)
   end)
 end
 

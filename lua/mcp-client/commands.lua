@@ -164,48 +164,45 @@ function M.authenticate(name)
   in_flight[name] = auth
 
   local settings = connect_config and connect_config.auth or {}
-  dcr().run_flow(
-    { server_url = record.url, client_id = settings.client_id, scope = settings.scope },
-    function(token, err)
-      if in_flight[name] ~= auth or config()._connect_config(name) ~= connect_config then
-        return
-      end
-      if err then
-        in_flight[name] = nil
-        activity.log(config()._tool_policy(name), "error", "authentication failed: " .. err)
-        vim.notify(string.format("mcp-client: authentication for %q failed: %s", name, err), vim.log.levels.WARN)
-        return
-      end
+  dcr().run_flow(vim.tbl_extend("force", settings, { server_url = record.url }), function(token, err)
+    if in_flight[name] ~= auth or config()._connect_config(name) ~= connect_config then
+      return
+    end
+    if err then
+      in_flight[name] = nil
+      activity.log(config()._tool_policy(name), "error", "authentication failed: " .. err)
+      vim.notify(string.format("mcp-client: authentication for %q failed: %s", name, err), vim.log.levels.WARN)
+      return
+    end
 
-      local saved, save_err = record.token_store:save(token)
-      if saved == false then
-        in_flight[name] = nil
-        activity.log(config()._tool_policy(name), "error", "could not save credentials")
-        return vim.notify(
-          string.format("mcp-client: could not save credentials for %q: %s", name, save_err),
+    local saved, save_err = record.token_store:save(token)
+    if saved == false then
+      in_flight[name] = nil
+      activity.log(config()._tool_policy(name), "error", "could not save credentials")
+      return vim.notify(
+        string.format("mcp-client: could not save credentials for %q: %s", name, save_err),
+        vim.log.levels.WARN
+      )
+    end
+
+    config()._invalidate_connection(name)
+    activity.log(config()._tool_policy(name), "info", "authentication completed")
+    M.reconnect_server(name, function(connect_err)
+      in_flight[name] = nil
+      if connect_err then
+        vim.notify(
+          string.format(
+            "mcp-client: authenticated %q and saved the new token, but reconnecting failed: %s",
+            name,
+            connect_err
+          ),
           vim.log.levels.WARN
         )
+        return
       end
-
-      config()._invalidate_connection(name)
-      activity.log(config()._tool_policy(name), "info", "authentication completed")
-      M.reconnect_server(name, function(connect_err)
-        in_flight[name] = nil
-        if connect_err then
-          vim.notify(
-            string.format(
-              "mcp-client: authenticated %q and saved the new token, but reconnecting failed: %s",
-              name,
-              connect_err
-            ),
-            vim.log.levels.WARN
-          )
-          return
-        end
-        vim.notify(string.format("mcp-client: authenticated and reconnected %q.", name), vim.log.levels.INFO)
-      end)
-    end
-  )
+      vim.notify(string.format("mcp-client: authenticated and reconnected %q.", name), vim.log.levels.INFO)
+    end)
+  end)
 end
 
 --- Whether a server record has a token_store at all. Does not consider

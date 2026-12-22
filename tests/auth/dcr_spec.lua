@@ -221,7 +221,7 @@ describe("auth.dcr", function()
     local function build_double(opts)
       opts = opts or {}
       return HttpDouble.new({
-        on_request = function(method, path, rest)
+        on_request = function(method, path, rest, head)
           -- The server's protected resource: 401 with a PRM pointer.
           if path == "/mcp" then
             if opts.post_only and method ~= "POST" then
@@ -272,6 +272,7 @@ describe("auth.dcr", function()
           end
           if method == "POST" and path == "/token" then
             opts.token_body = rest
+            opts.token_headers = head
             return {
               status = 200,
               body = vim.json.encode({
@@ -356,6 +357,68 @@ describe("auth.dcr", function()
       assert.is_nil(err)
       assert.are.equal("flow-access-token", result.access_token)
       assert.are.equal("configured-fallback-client", result.client_id)
+    end)
+
+    it("uses the fixed callback and client credentials for both exchange and refresh", function()
+      local opts = {}
+      double = build_double(opts)
+      opts.base_url = double.url
+      local socket = vim.uv.new_tcp()
+      assert(socket:bind("127.0.0.1", 0))
+      local port = socket:getsockname().port
+      socket:close()
+      local auth_url
+      local settings = {
+        server_url = double.url .. "/mcp",
+        issuer = double.url,
+        client_id = "static:id",
+        client_secret = "fixture secret",
+        redirect_uri = "http://127.0.0.1:" .. port .. "/oauth/return",
+        scope = { "read", "offline_access" },
+        authorization_params = { prompt = "consent" },
+        open_url = function(url)
+          auth_url = url
+          local state = url:match("[&?]state=([^&]+)")
+          http_get(port, "/unrelated?code=wrong&state=" .. state)
+          http_get(port, "/oauth/return?code=fixture-code&state=" .. state)
+          return true
+        end,
+      }
+      local result, err
+      dcr.run_flow(settings, function(token, failure)
+        result, err = token, failure
+      end)
+      assert.is_true(wait_for(function()
+        return result or err
+      end))
+      assert.is_nil(err)
+      assert.matches("prompt=consent", auth_url, 1, true)
+      assert.matches("scope=read%20offline_access", auth_url, 1, true)
+      assert.matches("code=fixture%-code", opts.token_body)
+      assert.matches("redirect_uri=http%3A%2F%2F127.0.0.1%3A" .. port .. "%2Foauth%2Freturn", opts.token_body, 1, true)
+      assert.matches(
+        "Authorization: Basic " .. vim.base64.encode("static%3Aid:fixture%20secret"),
+        opts.token_headers,
+        1,
+        true
+      )
+      assert.is_nil(opts.token_body:find("client_secret=", 1, true))
+      assert.is_nil(result.client_secret)
+      local refreshed, refresh_err
+      require("mcp-client.auth.refresh").refresh(result, function(token, failure)
+        refreshed, refresh_err = token, failure
+      end, settings)
+      assert.is_true(wait_for(function()
+        return refreshed or refresh_err
+      end))
+      assert.is_nil(refresh_err)
+      assert.matches("grant_type=refresh_token", opts.token_body, 1, true)
+      assert.matches(
+        "Authorization: Basic " .. vim.base64.encode("static%3Aid:fixture%20secret"),
+        opts.token_headers,
+        1,
+        true
+      )
     end)
 
     it("authenticates with endpoint-scoped resource metadata and OIDC discovery", function()
